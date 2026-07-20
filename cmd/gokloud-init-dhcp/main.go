@@ -54,20 +54,9 @@ func main() {
 		log.Fatalf("gokloud-init bootstrap failed: %v", err)
 	}
 
-	args := []string{fmt.Sprintf("-interface=%s", *iface)}
-	if *extraRoutePriority != 0 {
-		args = append(args, fmt.Sprintf("-extra_route_priority=%d", *extraRoutePriority))
-	}
-
-	switch result.Mode {
-	case "dhcp":
-	case "static":
-		if err := ensureFileHasContent(*staticConfigPath); err != nil {
-			log.Fatalf("static mode requires valid static lease at %s: %v", *staticConfigPath, err)
-		}
-		args = append(args, fmt.Sprintf("-static_network_config=%s", *staticConfigPath))
-	default:
-		log.Fatalf("unsupported resolved network mode %q", result.Mode)
+	args, err := buildDHCPExecArgs(*iface, *extraRoutePriority, result.Mode, *staticConfigPath)
+	if err != nil {
+		log.Fatalf("build dhcp args: %v", err)
 	}
 
 	if result.Source != "" {
@@ -94,4 +83,22 @@ func ensureFileHasContent(path string) error {
 		return errors.New("file is empty")
 	}
 	return nil
+}
+
+func buildDHCPExecArgs(iface string, extraRoutePriority int, mode, staticConfigPath string) ([]string, error) {
+	args := []string{fmt.Sprintf("-interface=%s", iface)}
+	if extraRoutePriority != 0 {
+		args = append(args, fmt.Sprintf("-extra_route_priority=%d", extraRoutePriority))
+	}
+	switch mode {
+	case "dhcp":
+	case "static":
+		if err := ensureFileHasContent(staticConfigPath); err != nil {
+			return nil, fmt.Errorf("static mode requires valid static lease at %s: %w", staticConfigPath, err)
+		}
+		args = append(args, fmt.Sprintf("-static_network_config=%s", staticConfigPath))
+	default:
+		return nil, fmt.Errorf("unsupported resolved network mode %q", mode)
+	}
+	return args, nil
 }

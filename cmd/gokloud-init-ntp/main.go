@@ -19,17 +19,13 @@ func main() {
 	)
 	flag.Parse()
 
-	args := flag.Args()
-	servers, disabled, err := cloudinit.ReadNTPState(*stateDir)
+	args, disabled, err := resolveNTPExecArgs(*stateDir, flag.Args())
 	if err != nil {
-		log.Fatalf("read ntp cloud-init state: %v", err)
+		log.Fatalf("resolve ntp startup state: %v", err)
 	}
 	if disabled {
 		log.Printf("cloud-init ntp.enabled=false requested; exiting without starting ntp")
 		os.Exit(125)
-	}
-	if len(servers) > 0 {
-		args = servers
 	}
 
 	path, err := exec.LookPath(*ntpBinary)
@@ -39,4 +35,19 @@ func main() {
 	if err := syscall.Exec(path, append([]string{path}, args...), os.Environ()); err != nil {
 		log.Fatalf("exec %s: %v", path, err)
 	}
+}
+
+func resolveNTPExecArgs(stateDir string, cliArgs []string) (args []string, disabled bool, err error) {
+	servers, disabled, err := cloudinit.ReadNTPState(stateDir)
+	if err != nil {
+		return nil, false, err
+	}
+	if disabled {
+		return nil, true, nil
+	}
+	args = append([]string{}, cliArgs...)
+	if len(servers) > 0 {
+		args = servers
+	}
+	return args, disabled, nil
 }

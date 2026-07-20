@@ -5,15 +5,23 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- New `internal/cloudinit` package to apply an appliance-safe cloud-config subset from NoCloud `user-data`:
-  - `write_files` (restricted to `/perm`, `/run`, `/tmp`)
-  - `hostname` / `fqdn`
-  - `ntp`
-- Persistent cloud-init module state under `/perm/cloud-init/state` for once-per-instance behavior.
-- New `cmd/gokloud-init-ntp` wrapper to read persisted NTP state and `exec` into gokrazy `ntp`.
+- New `internal/cloudinit` engine for an appliance-safe NoCloud `user-data` subset:
+  - `storage` (`version: 1`) with disk+format orchestration only (stable `/dev/disk/by-*` targets, `ext4`, optional label, first-boot marker behavior).
+  - `mounts` with allowlisted options and target restrictions to `/perm`, `/run`, `/tmp`.
+  - `write_files` with path restrictions to `/perm`, `/run`, `/tmp`, root-only ownership, and encoding support (`text/plain`, `base64`, `gzip`, `gzip+b64` forms).
+  - SSH material/state controls: `ssh_authorized_keys`, `users[*].ssh_authorized_keys`, and `ssh.enabled`.
+  - Host identity and locality controls: `hostname`, `fqdn`, `prefer_fqdn_over_hostname`, `preserve_hostname`, `timezone`.
+  - Service/runtime state persistence for `ntp`, `ca_certs`, and final-stage `power_state_change`.
+- Persistent cloud-init state under `/perm/cloud-init/state` (`modules/*.done` plus module state artifacts) for deterministic once-per-instance behavior.
+- New `cmd/gokloud-init-ntp` wrapper to consume persisted NTP state, exit `125` on disabled sentinel, and otherwise `exec` gokrazy `ntp`.
+- New `cmd/gokloud-init-ssh` wrapper to consume persisted SSH state, exit `125` when disabled, and otherwise `exec` configured SSH daemon.
 - Tests for cloud-config parsing/application and persisted state behavior in `internal/cloudinit/apply_test.go`.
+- Wrapper-level tests for DHCP argument resolution and NTP/SSH startup state handling.
 
 ### Changed
 - `cmd/gokloud-init-dhcp` now applies supported cloud-config modules before existing network bootstrap behavior and adds `-cloud_state_dir`.
 - `internal/netbootstrap` now exports seed discovery via `DiscoverSeed` and `Seed.Close` for reuse.
-- `README.md` updated to document supported modules, wrappers, and appliance guardrails.
+- `README.md` now documents the full supported key surface, appliance-safe subset boundaries, SSH state semantics, wrapper wiring, and operational caveats.
+- Hardened `write_files` path validation to reject symlink escapes that would resolve outside allowed appliance roots.
+- Hardened storage seed-media protection to reject CIDATA-labeled targets regardless of path alias.
+- Tightened network static parsing so `gateway4` and nameserver entries are IPv4-only.

@@ -180,3 +180,95 @@ ethernets:
 		t.Fatalf("result.Mode = %q, want static", result.Mode)
 	}
 }
+
+func TestApplyRejectsUnsupportedPersistedMode(t *testing.T) {
+	root := t.TempDir()
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	if err := os.MkdirAll(filepath.Dir(modePath), 0o755); err != nil {
+		t.Fatalf("MkdirAll(mode dir): %v", err)
+	}
+	if err := os.WriteFile(modePath, []byte("manual\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(mode): %v", err)
+	}
+
+	_, err := Apply(Options{
+		SeedDir:          filepath.Join(root, "missing-seed"),
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  filepath.Join(root, "perm", "network", "static-dhcp-lease.json"),
+	})
+	if err == nil {
+		t.Fatalf("Apply() error = nil, want unsupported mode error")
+	}
+	if !strings.Contains(err.Error(), `unsupported mode "manual"`) {
+		t.Fatalf("Apply() error = %v, want unsupported mode message", err)
+	}
+}
+
+func TestApplyRejectsIPv6GatewayInStaticConfig(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	userData := `#cloud-config
+network:
+  version: 2
+  ethernets:
+    eth0:
+      addresses:
+        - 10.99.1.10/24
+      gateway4: 2001:db8::1
+`
+	if err := os.WriteFile(filepath.Join(seed, "user-data"), []byte(userData), 0o600); err != nil {
+		t.Fatalf("WriteFile(user-data): %v", err)
+	}
+
+	_, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         filepath.Join(root, "perm", "network", "mode"),
+		StaticLeasePath:  filepath.Join(root, "perm", "network", "static-dhcp-lease.json"),
+	})
+	if err == nil {
+		t.Fatalf("Apply() error = nil, want IPv6 gateway rejection")
+	}
+	if !strings.Contains(err.Error(), "gateway4") || !strings.Contains(err.Error(), "must be an IPv4 address") {
+		t.Fatalf("Apply() error = %v, want IPv4 gateway validation message", err)
+	}
+}
+
+func TestApplyRejectsIPv6NameserverInStaticConfig(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	userData := `#cloud-config
+network:
+  version: 2
+  ethernets:
+    eth0:
+      addresses:
+        - 10.99.1.10/24
+      nameservers:
+        addresses:
+          - 2001:db8::53
+`
+	if err := os.WriteFile(filepath.Join(seed, "user-data"), []byte(userData), 0o600); err != nil {
+		t.Fatalf("WriteFile(user-data): %v", err)
+	}
+
+	_, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         filepath.Join(root, "perm", "network", "mode"),
+		StaticLeasePath:  filepath.Join(root, "perm", "network", "static-dhcp-lease.json"),
+	})
+	if err == nil {
+		t.Fatalf("Apply() error = nil, want IPv6 nameserver rejection")
+	}
+	if !strings.Contains(err.Error(), "nameserver") || !strings.Contains(err.Error(), "must be an IPv4 address") {
+		t.Fatalf("Apply() error = %v, want IPv4 nameserver validation message", err)
+	}
+}

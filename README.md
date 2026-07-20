@@ -1,45 +1,100 @@
 # gokloud-init
 
-`github.com/rpinz/gokloud-init` provides a minimal NoCloud cloud-config bootstrap
-for gokrazy images.
+`github.com/rpinz/gokloud-init` provides appliance-focused NoCloud bootstrap for
+gokrazy images.
 
-Current wrapper binaries:
+Wrapper binaries:
 
 - `cmd/gokloud-init-dhcp`
 - `cmd/gokloud-init-ntp`
+- `cmd/gokloud-init-ssh`
 
 ## `gokloud-init-dhcp` behavior
 
-1. Detect NoCloud seed data from `/perm/cloud-init`, optional CIDATA directory,
-   common mounted CIDATA paths, or `/dev/disk/by-label/CIDATA`.
-2. Parse a restricted cloud-config subset from `user-data` and apply modules:
-   - `write_files` (paths restricted to `/perm`, `/run`, `/tmp`)
-   - `hostname` / `fqdn`
-   - `ntp` (persisted server state for `gokloud-init-ntp`)
-3. Parse cloud-init network v2 (`dhcp4` or static IPv4 addressing).
-4. If `/perm/network/mode` is missing, write deterministic network defaults:
-   - `dhcp`, or
-   - `static` plus `/perm/network/static-dhcp-lease.json`
-5. `exec` into the gokrazy `dhcp` binary with arguments derived from the
-   resulting mode.
+1. Discover seed data from `/perm/cloud-init`, optional `-cidata_dir`, common
+   mounted CIDATA paths, or `-cidata_device` (`/dev/disk/by-label/CIDATA`).
+2. Apply supported cloud-config modules from `user-data`.
+3. Resolve network mode from cloud-init network v2 (when
+   `/perm/network/mode` is absent).
+4. `exec` into the gokrazy `dhcp` binary with resolved args.
 
-Existing `/perm/network/mode` is treated as operator-owned state and is not
-overwritten.
+`/perm/network/mode` is treated as operator-owned state. If it exists,
+`gokloud-init-dhcp` does not overwrite it.
 
-Cloud-config module state is stored under `/perm/cloud-init/state` to provide
-once-per-instance behavior for supported modules.
+### Supported cloud-config modules and boundaries
 
-## `gokloud-init-ntp` behavior
+Only the keys below are acted on.
 
-1. Read persisted NTP state from `/perm/cloud-init/state/ntp-servers`.
-2. If cloud-init requested `ntp.enabled: false`, exit with status `125` to
-   disable supervision startup.
-3. Otherwise `exec` into the gokrazy `ntp` binary, using persisted server list
-   when present.
+| Module/key family | Supported keys/forms | Appliance-safe boundary |
+| --- | --- | --- |
+| `storage` | `version: 1`, `config` with `disk` (`id`,`path`) + `format` (`id`,`volume`,`fstype`,`label`) | Formats only `ext4` on stable `/dev/disk/by-*` paths, refuses CIDATA labels/paths, never repartitions, and refuses conflicting existing FS/label. |
+| `mounts` | List entries `[source,target,fstype,options,freq,passno]` (2..6 fields) | Target must be under `/perm`, `/run`, or `/tmp`; options are allowlisted; `nosuid,nodev,nofail` are enforced. |
+| `write_files` | `path`,`content`,`encoding`,`permissions`,`owner`,`append`,`defer` | Path must be under `/perm`, `/run`, or `/tmp`, and the resolved target must remain under those roots (symlink escape is rejected); owner must be root (`root:root`/`0:0`/empty). |
+| `ssh_authorized_keys`, `users[*].ssh_authorized_keys`, `ssh.enabled` | Top-level keys target `root`; `users` entries require `name` and existing account | No user creation. User homes must resolve under `/perm`. Manages only cloud-init-owned `authorized_keys`. |
+| `hostname`,`fqdn`,`prefer_fqdn_over_hostname`,`preserve_hostname`,`create_hostname_file` | Hostname/FQDN selection and persistence | `preserve_hostname: true` skips setting hostname. `create_hostname_file` is accepted for compatibility but no separate host file is created. |
+| `timezone` | IANA timezone string | Validated via tz database; persisted and reapplied on each wrapper run. |
+| `ntp` | `enabled`,`pools`,`servers` | Persists deduplicated server list (or disabled sentinel) for `gokloud-init-ntp`. |
+| `ca_certs` | `remove_defaults`, `trusted` (PEM list) | Stores remove-defaults state and deduplicated trusted PEM bundle only. |
+| `power_state_change` | `mode` (`poweroff`/`halt`/`reboot`), `delay`, `timeout` | Final-stage one-shot appliance power action with persisted dispatched marker. |
 
-## Appliance subset guardrails
+Module state lives in `/perm/cloud-init/state` (`modules/*.done` plus module
+state files). Modules are once-per-instance unless state markers are removed.
 
-- No shell command modules (`bootcmd` / `runcmd`) are implemented.
-- `write_files` only supports writable appliance paths (`/perm`, `/run`, `/tmp`).
-- Unsupported/unsafe inputs return explicit errors instead of being silently
-  ignored.
+### Network subset (applied by `netbootstrap`)
+
+- Reads cloud-init network v2 from `user-data: network:` and/or `network-config`
+  (wrapped or direct form; `network-config` takes precedence).
+- Supports `dhcp4: true` or static IPv4 from `addresses[0]` (+ optional
+  IPv4-only `gateway4`, `nameservers.addresses`).
+- Prefers `eth0`; otherwise uses the first sorted ethernet key.
+- Writes `/perm/network/mode` (`dhcp` or `static`) and
+  `/perm/network/static-dhcp-lease.json` for static mode.
+- If `/perm/network/mode` already exists, it is treated as operator-owned and
+  no cloud-init network changes are applied.
+
+### SSH enable/disable semantics
+
+- `ssh.enabled` defaults to enabled when `ssh-state` is absent or empty.
+- On `ssh.enabled: false`, cloud-init:
+  - removes managed `authorized_keys` files tracked in `ssh-targets`,
+  - also removes currently resolved declared SSH target files,
+  - writes `/perm/cloud-init/state/ssh-state` as `__disabled__`.
+- On enabled state, cloud-init writes normalized/deduplicated keys and sets
+  `ssh-state` to `__enabled__`.
+- `gokloud-init-ssh` reads `ssh-state` on startup:
+  - `__disabled__` => exit `125` (supervisor should not start SSH daemon),
+  - missing/empty => start daemon (enabled default),
+  - invalid value => fail fast.
+
+## Wrapper wiring guidance
+
+Use all wrappers with the same `-cloud_state_dir` (default:
+`/perm/cloud-init/state`) so `gokloud-init-dhcp` can publish state that
+`gokloud-init-ntp` and `gokloud-init-ssh` consume.
+
+Typical wiring:
+
+- DHCP package command: `gokloud-init-dhcp -dhcp_bin=dhcp`
+- NTP package command: `gokloud-init-ntp -ntp_bin=ntp`
+- SSH package command: `gokloud-init-ssh -ssh_bin=dropbear`
+
+Add `-cloud_state_dir=...` to all three if you use a non-default state
+location.
+
+### Wrapper caveats
+
+- `gokloud-init-ntp` exits `125` when state contains only `__disabled__`; else
+  it uses persisted servers when present, otherwise passthrough CLI args.
+- `gokloud-init-ssh` exits `125` when `ssh-state` is `__disabled__`.
+- `gokloud-init-ntp`/`-ssh` read state only at startup; restart them after
+  `gokloud-init-dhcp` applies new cloud-init state.
+- If wrappers use different `-cloud_state_dir` values, enable/disable and
+  persisted settings will not line up.
+
+## Additional guardrails
+
+- No command-execution modules (`bootcmd`, `runcmd`) are implemented.
+- Only cloud-init keys listed above are applied.
+- Validated subsets (for example `ssh`, `users`, `storage`, `mounts`,
+  `timezone`, `ca_certs`, `power_state_change`) fail fast on unsupported or
+  unsafe forms.

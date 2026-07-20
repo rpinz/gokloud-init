@@ -349,19 +349,21 @@ func buildNetworkSettings(cfg networkConfigV2) (*networkSettings, error) {
 		IP:      ip,
 		Netmask: netmask,
 	}
-	if router := strings.TrimSpace(eth.Gateway4); router != "" {
-		if net.ParseIP(router) == nil {
-			return nil, fmt.Errorf("ethernet %s gateway4 %q is invalid", name, router)
+	if rawRouter := strings.TrimSpace(eth.Gateway4); rawRouter != "" {
+		router, err := parseIPv4Address(rawRouter)
+		if err != nil {
+			return nil, fmt.Errorf("ethernet %s gateway4 %q is invalid: %w", name, rawRouter, err)
 		}
 		lease.Router = router
 	}
-	for _, dns := range eth.Nameservers.Addresses {
-		dns = strings.TrimSpace(dns)
-		if dns == "" {
+	for _, rawDNS := range eth.Nameservers.Addresses {
+		rawDNS = strings.TrimSpace(rawDNS)
+		if rawDNS == "" {
 			continue
 		}
-		if net.ParseIP(dns) == nil {
-			return nil, fmt.Errorf("ethernet %s nameserver %q is invalid", name, dns)
+		dns, err := parseIPv4Address(rawDNS)
+		if err != nil {
+			return nil, fmt.Errorf("ethernet %s nameserver %q is invalid: %w", name, rawDNS, err)
 		}
 		lease.DNS = append(lease.DNS, dns)
 	}
@@ -398,6 +400,18 @@ func parseIPv4CIDR(raw string) (string, string, error) {
 		return "", "", errors.New("netmask is invalid")
 	}
 	return ip4.String(), mask.String(), nil
+}
+
+func parseIPv4Address(raw string) (string, error) {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return "", errors.New("must be an IPv4 address")
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return "", errors.New("must be an IPv4 address")
+	}
+	return ip4.String(), nil
 }
 
 func readMode(path string) (string, error) {
