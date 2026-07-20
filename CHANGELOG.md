@@ -20,8 +20,12 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - `cmd/gokloud-init-dhcp` now applies supported cloud-config modules before existing network bootstrap behavior and adds `-cloud_state_dir`.
+- `cmd/gokloud-init-dhcp` now supports `-seed_network_authoritative` so seed
+  network config can overwrite existing `/perm/network/mode` and static lease.
 - `internal/netbootstrap` now exports seed discovery via `DiscoverSeed` and `Seed.Close` for reuse.
 - `README.md` now documents the full supported key surface, appliance-safe subset boundaries, SSH state semantics, wrapper wiring, and operational caveats.
 - Hardened `write_files` path validation to reject symlink escapes that would resolve outside allowed appliance roots.
 - Hardened storage seed-media protection to reject CIDATA-labeled targets regardless of path alias.
 - Tightened network static parsing so `gateway4` and nameserver entries are IPv4-only.
+- CIDATA seed discovery now also checks lowercase mounted paths and default device fallbacks (`/dev/disk/by-label/cidata`, `/dev/sr0`, `/dev/cdrom`) when default CIDATA device path is used.
+- `gokloud-init-dhcp` now fails safe to DHCP when static mode is resolved but static lease content is missing/empty at startup.

@@ -12,14 +12,19 @@ Wrapper binaries:
 ## `gokloud-init-dhcp` behavior
 
 1. Discover seed data from `/perm/cloud-init`, optional `-cidata_dir`, common
-   mounted CIDATA paths, or `-cidata_device` (`/dev/disk/by-label/CIDATA`).
+   mounted CIDATA paths, or `-cidata_device` (`/dev/disk/by-label/CIDATA`, with
+   lowercase-label fallback to `/dev/disk/by-label/cidata` and CD-ROM fallbacks
+   `/dev/sr0` and `/dev/cdrom`).
 2. Apply supported cloud-config modules from `user-data`.
-3. Resolve network mode from cloud-init network v2 (when
-   `/perm/network/mode` is absent).
+3. Resolve network mode from cloud-init network v2.
 4. `exec` into the gokrazy `dhcp` binary with resolved args.
 
 `/perm/network/mode` is treated as operator-owned state. If it exists,
 `gokloud-init-dhcp` does not overwrite it.
+
+Set `-seed_network_authoritative=true` to make cloud-init network config
+authoritative whenever seed network data is present (existing mode/lease are
+updated to match seed values).
 
 ### Supported cloud-config modules and boundaries
 
@@ -49,8 +54,9 @@ state files). Modules are once-per-instance unless state markers are removed.
 - Prefers `eth0`; otherwise uses the first sorted ethernet key.
 - Writes `/perm/network/mode` (`dhcp` or `static`) and
   `/perm/network/static-dhcp-lease.json` for static mode.
-- If `/perm/network/mode` already exists, it is treated as operator-owned and
-  no cloud-init network changes are applied.
+- Default mode preserves existing `/perm/network/mode` as operator-owned state.
+- With `-seed_network_authoritative=true`, seed network config is applied even
+  when `/perm/network/mode` already exists.
 
 ### SSH enable/disable semantics
 
@@ -83,6 +89,8 @@ location.
 
 ### Wrapper caveats
 
+- `gokloud-init-dhcp` fails safe to DHCP when resolved mode is `static` but the
+  static lease file is missing/empty at startup.
 - `gokloud-init-ntp` exits `125` when state contains only `__disabled__`; else
   it uses persisted servers when present, otherwise passthrough CLI args.
 - `gokloud-init-ssh` exits `125` when `ssh-state` is `__disabled__`.

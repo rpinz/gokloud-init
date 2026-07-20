@@ -17,23 +17,32 @@ import (
 const (
 	defaultSeedDir         = "/perm/cloud-init"
 	defaultCIDATADevice    = "/dev/disk/by-label/CIDATA"
+	defaultCIDATADeviceAlt = "/dev/disk/by-label/cidata"
+	defaultCDROMDevice     = "/dev/sr0"
+	defaultCDROMDeviceAlt  = "/dev/cdrom"
 	defaultModePath        = "/perm/network/mode"
 	defaultStaticLeasePath = "/perm/network/static-dhcp-lease.json"
 )
 
 var defaultMountedCIDATADirs = []string{
 	"/media/CIDATA",
+	"/media/cidata",
 	"/mnt/CIDATA",
+	"/mnt/cidata",
 	"/run/media/CIDATA",
+	"/run/media/cidata",
 	"/run/cidata",
 }
 
+var errMountCIDATADevice = errors.New("mount CIDATA device")
+
 type Options struct {
-	SeedDir          string
-	CIDATADir        string
-	CIDATADevicePath string
-	ModePath         string
-	StaticLeasePath  string
+	SeedDir                  string
+	CIDATADir                string
+	CIDATADevicePath         string
+	ModePath                 string
+	StaticLeasePath          string
+	SeedNetworkAuthoritative bool
 }
 
 type Result struct {
@@ -92,12 +101,9 @@ type staticLease struct {
 
 func Apply(opts Options) (Result, error) {
 	opts = withDefaults(opts)
-	mode, err := readMode(opts.ModePath)
+	currentMode, err := readMode(opts.ModePath)
 	if err != nil {
 		return Result{}, fmt.Errorf("read mode %s: %w", opts.ModePath, err)
-	}
-	if mode != "" {
-		return Result{Mode: mode}, nil
 	}
 
 	seed, err := DiscoverSeed(opts)
@@ -112,7 +118,10 @@ func Apply(opts Options) (Result, error) {
 
 	result := Result{
 		Mode:    "dhcp",
-		Applied: true,
+		Applied: false,
+	}
+	if currentMode != "" {
+		result.Mode = currentMode
 	}
 	if seed != nil {
 		result.Source = seed.Source
@@ -121,22 +130,31 @@ func Apply(opts Options) (Result, error) {
 			return Result{}, err
 		}
 		if settings != nil {
-			result.Mode = settings.Mode
-			if err := writeMode(opts.ModePath, settings.Mode); err != nil {
-				return Result{}, err
-			}
-			if settings.Mode == "static" {
-				if err := writeStaticLease(opts.StaticLeasePath, settings.Lease); err != nil {
+			if currentMode == "" || opts.SeedNetworkAuthoritative {
+				result.Mode = settings.Mode
+				if err := writeMode(opts.ModePath, settings.Mode); err != nil {
 					return Result{}, err
 				}
+				if settings.Mode == "static" {
+					if err := writeStaticLease(opts.StaticLeasePath, settings.Lease); err != nil {
+						return Result{}, err
+					}
+				} else if err := removeFileIfExists(opts.StaticLeasePath); err != nil {
+					return Result{}, err
+				}
+				result.Applied = true
 			}
 			return result, nil
 		}
 	}
 
+	if currentMode != "" {
+		return result, nil
+	}
 	if err := writeMode(opts.ModePath, result.Mode); err != nil {
 		return Result{}, err
 	}
+	result.Applied = true
 	return result, nil
 }
 
@@ -200,17 +218,33 @@ func discoverSeed(opts Options) (*discoveredSeed, error) {
 		}
 	}
 
-	device := strings.TrimSpace(opts.CIDATADevicePath)
-	if device == "" {
+	deviceCandidates := cidataDeviceCandidates(opts.CIDATADevicePath)
+	if len(deviceCandidates) == 0 {
 		return nil, nil
 	}
-	if _, err := os.Stat(device); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("stat CIDATA device %s: %w", device, err)
-	}
 
+	for _, device := range deviceCandidates {
+		if _, err := os.Stat(device); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("stat CIDATA device %s: %w", device, err)
+		}
+		seed, err := discoverSeedFromDevice(device)
+		if err != nil {
+			if errors.Is(err, errMountCIDATADevice) {
+				continue
+			}
+			return nil, err
+		}
+		if seed != nil {
+			return seed, nil
+		}
+	}
+	return nil, nil
+}
+
+func discoverSeedFromDevice(device string) (*discoveredSeed, error) {
 	mountDir, err := os.MkdirTemp("", "gokloud-init-cidata-*")
 	if err != nil {
 		return nil, fmt.Errorf("create CIDATA mount dir: %w", err)
@@ -224,7 +258,7 @@ func discoverSeed(opts Options) (*discoveredSeed, error) {
 	}
 	if !mounted {
 		_ = os.RemoveAll(mountDir)
-		return nil, fmt.Errorf("mount CIDATA device %s", device)
+		return nil, fmt.Errorf("%w %s", errMountCIDATADevice, device)
 	}
 
 	cleanup := func() error {
@@ -255,6 +289,19 @@ func discoverSeed(opts Options) (*discoveredSeed, error) {
 		dir:     mountDir,
 		cleanup: cleanup,
 	}, nil
+}
+
+func cidataDeviceCandidates(path string) []string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	candidates := []string{path}
+	if path == defaultCIDATADevice {
+		candidates = append(candidates, defaultCIDATADeviceAlt)
+		candidates = append(candidates, defaultCDROMDevice, defaultCDROMDeviceAlt)
+	}
+	return candidates
 }
 
 func hasSeedData(dir string) (bool, error) {
@@ -443,6 +490,13 @@ func writeStaticLease(path string, lease staticLease) error {
 	}
 	payload = append(payload, '\n')
 	return writeFileAtomic(path, payload, 0o600)
+}
+
+func removeFileIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func readEffectiveValue(path string) (string, error) {

@@ -10,9 +10,12 @@ import (
 
 func TestBuildDHCPExecArgs(t *testing.T) {
 	t.Run("dhcp mode", func(t *testing.T) {
-		args, err := buildDHCPExecArgs("eth0", 0, "dhcp", "")
+		args, mode, err := buildDHCPExecArgs("eth0", 0, "dhcp", "")
 		if err != nil {
 			t.Fatalf("buildDHCPExecArgs() error = %v", err)
+		}
+		if mode != "dhcp" {
+			t.Fatalf("mode = %q, want dhcp", mode)
 		}
 		want := []string{"-interface=eth0"}
 		if !reflect.DeepEqual(args, want) {
@@ -21,9 +24,12 @@ func TestBuildDHCPExecArgs(t *testing.T) {
 	})
 
 	t.Run("dhcp mode with extra route priority", func(t *testing.T) {
-		args, err := buildDHCPExecArgs("uplink0", 23, "dhcp", "")
+		args, mode, err := buildDHCPExecArgs("uplink0", 23, "dhcp", "")
 		if err != nil {
 			t.Fatalf("buildDHCPExecArgs() error = %v", err)
+		}
+		if mode != "dhcp" {
+			t.Fatalf("mode = %q, want dhcp", mode)
 		}
 		want := []string{"-interface=uplink0", "-extra_route_priority=23"}
 		if !reflect.DeepEqual(args, want) {
@@ -37,9 +43,12 @@ func TestBuildDHCPExecArgs(t *testing.T) {
 		if err := os.WriteFile(staticConfigPath, []byte("{\"IP\":\"10.0.0.2\"}\n"), 0o600); err != nil {
 			t.Fatalf("WriteFile(static config): %v", err)
 		}
-		args, err := buildDHCPExecArgs("eth0", 0, "static", staticConfigPath)
+		args, mode, err := buildDHCPExecArgs("eth0", 0, "static", staticConfigPath)
 		if err != nil {
 			t.Fatalf("buildDHCPExecArgs() error = %v", err)
+		}
+		if mode != "static" {
+			t.Fatalf("mode = %q, want static", mode)
 		}
 		want := []string{"-interface=eth0", "-static_network_config=" + staticConfigPath}
 		if !reflect.DeepEqual(args, want) {
@@ -53,7 +62,7 @@ func TestBuildDHCPExecArgs(t *testing.T) {
 		if err := os.WriteFile(staticConfigPath, []byte("   \n"), 0o600); err != nil {
 			t.Fatalf("WriteFile(static config): %v", err)
 		}
-		_, err := buildDHCPExecArgs("eth0", 0, "static", staticConfigPath)
+		_, _, err := buildDHCPExecArgs("eth0", 0, "static", staticConfigPath)
 		if err == nil {
 			t.Fatalf("buildDHCPExecArgs() error = nil, want static config validation error")
 		}
@@ -65,7 +74,7 @@ func TestBuildDHCPExecArgs(t *testing.T) {
 	t.Run("static mode rejects missing lease file", func(t *testing.T) {
 		root := t.TempDir()
 		staticConfigPath := filepath.Join(root, "missing-static-dhcp-lease.json")
-		_, err := buildDHCPExecArgs("eth0", 0, "static", staticConfigPath)
+		_, _, err := buildDHCPExecArgs("eth0", 0, "static", staticConfigPath)
 		if err == nil {
 			t.Fatalf("buildDHCPExecArgs() error = nil, want missing static config error")
 		}
@@ -78,7 +87,7 @@ func TestBuildDHCPExecArgs(t *testing.T) {
 	})
 
 	t.Run("rejects unsupported mode", func(t *testing.T) {
-		_, err := buildDHCPExecArgs("eth0", 0, "unknown", "")
+		_, _, err := buildDHCPExecArgs("eth0", 0, "unknown", "")
 		if err == nil {
 			t.Fatalf("buildDHCPExecArgs() error = nil, want unsupported mode error")
 		}
