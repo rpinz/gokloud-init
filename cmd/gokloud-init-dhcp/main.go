@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/rpinz/gokloud-init/internal/cloudinit"
 	"github.com/rpinz/gokloud-init/internal/netbootstrap"
 )
 
@@ -23,10 +24,24 @@ func main() {
 		seedDir            = flag.String("seed_dir", "/perm/cloud-init", "cloud-init seed directory")
 		cidataDir          = flag.String("cidata_dir", "", "optional mounted CIDATA directory")
 		cidataDevice       = flag.String("cidata_device", "/dev/disk/by-label/CIDATA", "CIDATA device path for mount fallback")
+		cloudStateDir      = flag.String("cloud_state_dir", cloudinit.DefaultStateDir, "path to persisted cloud-init module state")
 		dhcpBinary         = flag.String("dhcp_bin", "dhcp", "dhcp executable name/path")
 		extraRoutePriority = flag.Int("extra_route_priority", 0, "extra route priority passed through to dhcp")
 	)
 	flag.Parse()
+
+	cloudResult, err := cloudinit.Apply(cloudinit.Options{
+		SeedDir:          *seedDir,
+		CIDATADir:        *cidataDir,
+		CIDATADevicePath: *cidataDevice,
+		StateDir:         *cloudStateDir,
+	})
+	if err != nil {
+		log.Fatalf("gokloud-init cloud-config apply failed: %v", err)
+	}
+	if cloudResult.Source != "" && len(cloudResult.ModulesApplied) > 0 {
+		log.Printf("gokloud-init cloud-config source=%q modules=%v", cloudResult.Source, cloudResult.ModulesApplied)
+	}
 
 	result, err := netbootstrap.Apply(netbootstrap.Options{
 		SeedDir:          *seedDir,

@@ -42,6 +42,12 @@ type Result struct {
 	Applied bool
 }
 
+type Seed struct {
+	Source  string
+	Dir     string
+	cleanup func() error
+}
+
 type discoveredSeed struct {
 	source  string
 	dir     string
@@ -94,13 +100,13 @@ func Apply(opts Options) (Result, error) {
 		return Result{Mode: mode}, nil
 	}
 
-	seed, err := discoverSeed(opts)
+	seed, err := DiscoverSeed(opts)
 	if err != nil {
 		return Result{}, err
 	}
-	if seed != nil && seed.cleanup != nil {
+	if seed != nil {
 		defer func() {
-			_ = seed.cleanup()
+			_ = seed.Close()
 		}()
 	}
 
@@ -109,8 +115,8 @@ func Apply(opts Options) (Result, error) {
 		Applied: true,
 	}
 	if seed != nil {
-		result.Source = seed.source
-		settings, err := parseSeedNetwork(seed.dir)
+		result.Source = seed.Source
+		settings, err := parseSeedNetwork(seed.Dir)
 		if err != nil {
 			return Result{}, err
 		}
@@ -132,6 +138,29 @@ func Apply(opts Options) (Result, error) {
 		return Result{}, err
 	}
 	return result, nil
+}
+
+func DiscoverSeed(opts Options) (*Seed, error) {
+	opts = withDefaults(opts)
+	discovered, err := discoverSeed(opts)
+	if err != nil {
+		return nil, err
+	}
+	if discovered == nil {
+		return nil, nil
+	}
+	return &Seed{
+		Source:  discovered.source,
+		Dir:     discovered.dir,
+		cleanup: discovered.cleanup,
+	}, nil
+}
+
+func (s *Seed) Close() error {
+	if s == nil || s.cleanup == nil {
+		return nil
+	}
+	return s.cleanup()
 }
 
 func withDefaults(opts Options) Options {
