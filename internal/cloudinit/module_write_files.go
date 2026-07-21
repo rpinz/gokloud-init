@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 type writeFilesHandler struct{}
@@ -75,7 +77,7 @@ func writeConfiguredFile(item writeFileItem) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, perm)
+		f, err := openFileNoFollow(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, perm)
 		if err != nil {
 			return err
 		}
@@ -85,7 +87,7 @@ func writeConfiguredFile(item writeFileItem) error {
 		}
 		return f.Close()
 	}
-	return writeFileAtomic(path, payload, perm)
+	return writeFileAtomicNoFollow(path, payload, perm)
 }
 
 func sanitizeWritePath(path string) (string, error) {
@@ -107,7 +109,7 @@ func sanitizeWritePath(path string) (string, error) {
 	if !isPathUnderAllowedPrefixes(resolved, allowedWritePrefixes) {
 		return "", fmt.Errorf("path %q resolves to %q outside allowed prefixes %v", cleaned, resolved, allowedWritePrefixes)
 	}
-	return cleaned, nil
+	return resolved, nil
 }
 
 func validateOwner(owner string) error {
@@ -184,22 +186,23 @@ func isPathUnderAllowedPrefixes(path string, allowedPrefixes []string) bool {
 }
 
 func resolveWriteTargetPath(path string) (string, error) {
-	info, err := os.Lstat(path)
-	switch {
-	case err == nil:
-		if info.Mode()&os.ModeSymlink != 0 {
-			return resolveExistingPath(path)
-		}
-	case errors.Is(err, os.ErrNotExist):
-	default:
-		return "", err
-	}
-
 	resolvedParent, err := resolveExistingPath(filepath.Dir(path))
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(resolvedParent, filepath.Base(path)), nil
+	targetPath := filepath.Join(resolvedParent, filepath.Base(path))
+	info, err := os.Lstat(targetPath)
+	switch {
+	case err == nil:
+		if info.Mode()&os.ModeSymlink != 0 {
+			return resolveExistingPath(targetPath)
+		}
+		return targetPath, nil
+	case errors.Is(err, os.ErrNotExist):
+		return targetPath, nil
+	default:
+		return "", err
+	}
 }
 
 func resolveExistingPath(path string) (string, error) {
@@ -226,4 +229,84 @@ func resolveExistingPath(path string) (string, error) {
 		missingParts = append(missingParts, filepath.Base(current))
 		current = filepath.Dir(current)
 	}
+}
+
+func openDirNoFollow(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+func openFileNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
+	parentDir := filepath.Dir(path)
+	base := filepath.Base(path)
+	dir, err := openDirNoFollow(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+
+	fd, err := syscall.Openat(int(dir.Fd()), base, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, uint32(perm))
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+func writeFileAtomicNoFollow(path string, payload []byte, perm os.FileMode) error {
+	parentDir := filepath.Dir(path)
+	if err := os.MkdirAll(parentDir, 0o750); err != nil {
+		return err
+	}
+	dir, err := openDirNoFollow(parentDir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+
+	base := filepath.Base(path)
+	tmpName, tmp, err := createTempFileNoFollow(dir, base, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = syscall.Unlinkat(int(dir.Fd()), tmpName)
+		}
+	}()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := syscall.Renameat(int(dir.Fd()), tmpName, int(dir.Fd()), base); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func createTempFileNoFollow(dir *os.File, base string, perm os.FileMode) (string, *os.File, error) {
+	dirFD := int(dir.Fd())
+	for i := 0; i < 128; i++ {
+		name := fmt.Sprintf(".%s.tmp-%d-%d-%d", base, os.Getpid(), time.Now().UnixNano(), i)
+		fd, err := syscall.Openat(dirFD, name, syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, uint32(perm))
+		if err == nil {
+			return name, os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name)), nil
+		}
+		if errors.Is(err, syscall.EEXIST) {
+			continue
+		}
+		return "", nil, err
+	}
+	return "", nil, errors.New("create temp file: exhausted retries")
 }

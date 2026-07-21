@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -109,5 +110,75 @@ func TestWriteConfiguredFileRejectsAppendEscapeViaSymlink(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(outsideDir, "append.txt")); !os.IsNotExist(statErr) {
 		t.Fatalf("outside file exists or stat error unexpected: %v", statErr)
+	}
+}
+
+func TestWriteConfiguredFileRejectsExistingFileViaParentSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	permDir := filepath.Join(root, "perm")
+	runDir := filepath.Join(root, "run")
+	tmpDir := filepath.Join(root, "tmp")
+	outsideDir := filepath.Join(root, "outside")
+	for _, dir := range []string{permDir, runDir, tmpDir, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(permDir, "escape")); err != nil {
+		t.Fatalf("Symlink(escape): %v", err)
+	}
+
+	existingOutside := filepath.Join(outsideDir, "existing.txt")
+	if err := os.WriteFile(existingOutside, []byte("outside\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(existing outside): %v", err)
+	}
+
+	prevAllowed := allowedWritePrefixes
+	allowedWritePrefixes = []string{permDir, runDir, tmpDir}
+	t.Cleanup(func() {
+		allowedWritePrefixes = prevAllowed
+	})
+
+	err := writeConfiguredFile(writeFileItem{
+		Path:    filepath.Join(permDir, "escape", "existing.txt"),
+		Content: "new-content\n",
+	})
+	if err == nil {
+		t.Fatalf("writeConfiguredFile() error = nil, want existing-file symlink-escape rejection")
+	}
+	if !strings.Contains(err.Error(), "resolves to") {
+		t.Fatalf("writeConfiguredFile() error = %v, want resolved-path rejection", err)
+	}
+
+	raw, readErr := os.ReadFile(existingOutside)
+	if readErr != nil {
+		t.Fatalf("ReadFile(existing outside): %v", readErr)
+	}
+	if string(raw) != "outside\n" {
+		t.Fatalf("outside file content = %q, want %q", string(raw), "outside\n")
+	}
+}
+
+func TestOpenFileNoFollowRejectsSymlinkTarget(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "perm")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatalf("MkdirAll(parent): %v", err)
+	}
+	target := filepath.Join(parent, "target.txt")
+	if err := os.WriteFile(target, []byte("original\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(target): %v", err)
+	}
+	linkPath := filepath.Join(parent, "link.txt")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatalf("Symlink(link): %v", err)
+	}
+
+	_, err := openFileNoFollow(linkPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err == nil {
+		t.Fatalf("openFileNoFollow() error = nil, want symlink rejection")
+	}
+	if !strings.Contains(err.Error(), "too many levels of symbolic links") && !strings.Contains(err.Error(), syscall.ELOOP.Error()) {
+		t.Fatalf("openFileNoFollow() error = %v, want ELOOP-like error", err)
 	}
 }
