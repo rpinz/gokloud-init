@@ -1,6 +1,12 @@
 package cloudinit
 
-import "syscall"
+import (
+	"fmt"
+	"strings"
+	"syscall"
+
+	"gopkg.in/yaml.v3"
+)
 
 const (
 	DefaultStateDir  = "/perm/cloud-init/state"
@@ -57,7 +63,7 @@ type cloudConfigDoc struct {
 	NTP                *ntpConfig      `yaml:"ntp"`
 	SSH                *sshConfig      `yaml:"ssh"`
 	SSHAuthorizedKeys  []string        `yaml:"ssh_authorized_keys"`
-	Users              []userKeyTarget `yaml:"users"`
+	Users              userKeyTargets  `yaml:"users"`
 	Storage            *storageConfig  `yaml:"storage"`
 	Mounts             [][]any         `yaml:"mounts"`
 	Timezone           string          `yaml:"timezone"`
@@ -88,6 +94,34 @@ type sshConfig struct {
 type userKeyTarget struct {
 	Name              string   `yaml:"name"`
 	SSHAuthorizedKeys []string `yaml:"ssh_authorized_keys"`
+}
+
+type userKeyTargets []userKeyTarget
+
+func (targets *userKeyTargets) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.SequenceNode {
+		return fmt.Errorf("users: unsupported form, expected a list of user mappings")
+	}
+	var parsed []userKeyTarget
+	for i, entry := range node.Content {
+		switch entry.Kind {
+		case yaml.ScalarNode:
+			if strings.EqualFold(strings.TrimSpace(entry.Value), "default") {
+				continue
+			}
+			return fmt.Errorf("users[%d]: unsupported scalar user %q", i, strings.TrimSpace(entry.Value))
+		case yaml.MappingNode:
+			var target userKeyTarget
+			if err := entry.Decode(&target); err != nil {
+				return fmt.Errorf("users[%d]: %w", i, err)
+			}
+			parsed = append(parsed, target)
+		default:
+			return fmt.Errorf("users[%d]: unsupported form, expected mapping with name and optional ssh_authorized_keys", i)
+		}
+	}
+	*targets = parsed
+	return nil
 }
 
 type storageConfig struct {

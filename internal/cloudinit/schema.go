@@ -143,6 +143,12 @@ func validateUsersSubsetNode(node *yaml.Node) error {
 	seen := map[string]struct{}{}
 	for i, userNode := range node.Content {
 		path := fmt.Sprintf("users[%d]", i)
+		if userNode.Kind == yaml.ScalarNode {
+			if strings.EqualFold(strings.TrimSpace(userNode.Value), "default") {
+				continue
+			}
+			return fmt.Errorf("%s: unsupported scalar user %q", path, strings.TrimSpace(userNode.Value))
+		}
 		if userNode.Kind != yaml.MappingNode {
 			return fmt.Errorf("%s: unsupported form, expected mapping with name and optional ssh_authorized_keys", path)
 		}

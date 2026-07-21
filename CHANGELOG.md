@@ -28,4 +28,21 @@ All notable changes to this project will be documented in this file.
 - Hardened storage seed-media protection to reject CIDATA-labeled targets regardless of path alias.
 - Tightened network static parsing so `gateway4` and nameserver entries are IPv4-only.
 - CIDATA seed discovery now also checks lowercase mounted paths and default device fallbacks (`/dev/disk/by-label/cidata`, `/dev/sr0`, `/dev/cdrom`) when default CIDATA device path is used.
-- `gokloud-init-dhcp` now fails safe to DHCP when static mode is resolved but static lease content is missing/empty at startup.
+- `gokloud-init-dhcp` now fails safe to DHCP when static mode is resolved but static lease content is missing, empty, malformed, or missing required IPv4 fields at startup.
+- `gokloud-init-dhcp` now continues network bootstrap when cloud-config module validation fails, preventing malformed non-network cloud-config sections from blocking network startup.
+- CIDATA device discovery now scans optical-node patterns (`/dev/sr*`, `/dev/cdrom*`) in addition to default CIDATA label/device fallbacks.
+- `internal/netbootstrap` now supports cloud-init network config `version: 1`
+  (physical interface dhcp/static subnets with IPv4 address/netmask/gateway and
+  dns_nameservers) in addition to existing v2 support.
+- Cloud-config parser now accepts `users: [default, ...]` form and keeps
+  processing mapped user entries used for SSH key targets.
+- `internal/netbootstrap` static v1 parsing now accepts CIDR address forms and
+  prefix netmask forms in addition to dotted netmask notation, with mismatch
+  validation when both CIDR and netmask are supplied.
+- `cmd/gokloud-init-dhcp` now converts persisted static lease JSON into
+  `gokrazy/cmd/dhcp` static input encoding, fixing static apply failures caused
+  by netmask JSON encoding mismatch.
+- `cmd/gokloud-init-dhcp` now validates static apply as an explicit step and
+  falls back to DHCP when static apply exits non-success or times out.
+- `cmd/gokloud-init-dhcp` now falls back from requested interface `eth0` to the
+  first non-loopback interface when requested interface is not present.

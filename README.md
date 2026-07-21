@@ -14,7 +14,7 @@ Wrapper binaries:
 1. Discover seed data from `/perm/cloud-init`, optional `-cidata_dir`, common
    mounted CIDATA paths, or `-cidata_device` (`/dev/disk/by-label/CIDATA`, with
    lowercase-label fallback to `/dev/disk/by-label/cidata` and CD-ROM fallbacks
-   `/dev/sr0` and `/dev/cdrom`).
+   `/dev/sr0` and `/dev/cdrom`, plus optical-node scan `/dev/sr*`/`/dev/cdrom*`).
 2. Apply supported cloud-config modules from `user-data`.
 3. Resolve network mode from cloud-init network v2.
 4. `exec` into the gokrazy `dhcp` binary with resolved args.
@@ -35,7 +35,7 @@ Only the keys below are acted on.
 | `storage` | `version: 1`, `config` with `disk` (`id`,`path`) + `format` (`id`,`volume`,`fstype`,`label`) | Formats only `ext4` on stable `/dev/disk/by-*` paths, refuses CIDATA labels/paths, never repartitions, and refuses conflicting existing FS/label. |
 | `mounts` | List entries `[source,target,fstype,options,freq,passno]` (2..6 fields) | Target must be under `/perm`, `/run`, or `/tmp`; options are allowlisted; `nosuid,nodev,nofail` are enforced. |
 | `write_files` | `path`,`content`,`encoding`,`permissions`,`owner`,`append`,`defer` | Path must be under `/perm`, `/run`, or `/tmp`, and the resolved target must remain under those roots (symlink escape is rejected); owner must be root (`root:root`/`0:0`/empty). |
-| `ssh_authorized_keys`, `users[*].ssh_authorized_keys`, `ssh.enabled` | Top-level keys target `root`; `users` entries require `name` and existing account | No user creation. User homes must resolve under `/perm`. Manages only cloud-init-owned `authorized_keys`. |
+| `ssh_authorized_keys`, `users[*].ssh_authorized_keys`, `ssh.enabled` | Top-level keys target `root`; `users` mapping entries require `name` and existing account (`users: - default` is accepted as passthrough) | No user creation. User homes must resolve under `/perm`. Manages only cloud-init-owned `authorized_keys`. |
 | `hostname`,`fqdn`,`prefer_fqdn_over_hostname`,`preserve_hostname`,`create_hostname_file` | Hostname/FQDN selection and persistence | `preserve_hostname: true` skips setting hostname. `create_hostname_file` is accepted for compatibility but no separate host file is created. |
 | `timezone` | IANA timezone string | Validated via tz database; persisted and reapplied on each wrapper run. |
 | `ntp` | `enabled`,`pools`,`servers` | Persists deduplicated server list (or disabled sentinel) for `gokloud-init-ntp`. |
@@ -47,8 +47,13 @@ state files). Modules are once-per-instance unless state markers are removed.
 
 ### Network subset (applied by `netbootstrap`)
 
-- Reads cloud-init network v2 from `user-data: network:` and/or `network-config`
-  (wrapped or direct form; `network-config` takes precedence).
+- Reads cloud-init network v1/v2 from `user-data: network:` and/or
+  `network-config` (wrapped or direct form; `network-config` takes precedence).
+- For v1 (`version: 1`), supports `config` entries with `type: physical`,
+  subnet `type: dhcp`/`static`, and static IPv4 `address`/`netmask`/`gateway`
+  plus `dns_nameservers` (including `type: nameserver` entries). Static accepts
+  dotted netmasks, CIDR address forms (for example `10.0.0.10/24`), and prefix
+  netmask forms (for example `netmask: 24`).
 - Supports `dhcp4: true` or static IPv4 from `addresses[0]` (+ optional
   IPv4-only `gateway4`, `nameservers.addresses`).
 - Prefers `eth0`; otherwise uses the first sorted ethernet key.
@@ -90,7 +95,18 @@ location.
 ### Wrapper caveats
 
 - `gokloud-init-dhcp` fails safe to DHCP when resolved mode is `static` but the
-  static lease file is missing/empty at startup.
+  static lease file is missing, empty, malformed, or missing required IPv4
+  fields at startup.
+- `gokloud-init-dhcp` converts persisted static lease JSON into the
+  `gokrazy/cmd/dhcp` static input format before apply, preventing netmask
+  encoding mismatches from causing static boot failure.
+- `gokloud-init-dhcp` validates static apply as an explicit step and falls back
+  to DHCP when static apply exits non-success or times out.
+- `gokloud-init-dhcp` falls back from requested interface `eth0` to the first
+  non-loopback interface when the requested name is absent.
+- `gokloud-init-dhcp` keeps network bootstrap active even when cloud-config
+  module validation fails, so malformed non-network cloud-config sections do not
+  block DHCP/static bring-up.
 - `gokloud-init-ntp` exits `125` when state contains only `__disabled__`; else
   it uses persisted servers when present, otherwise passthrough CLI args.
 - `gokloud-init-ssh` exits `125` when `ssh-state` is `__disabled__`.

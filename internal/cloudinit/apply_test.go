@@ -368,6 +368,37 @@ power_state_change:
 	}
 }
 
+func TestParseUserDataAllowsDefaultUserEntry(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	userData := `#cloud-config
+users:
+  - default
+  - name: root
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockRootKey root@example
+`
+	if err := os.WriteFile(filepath.Join(seed, "user-data"), []byte(userData), 0o600); err != nil {
+		t.Fatalf("WriteFile(user-data): %v", err)
+	}
+	doc, err := parseUserData(seed)
+	if err != nil {
+		t.Fatalf("parseUserData() error = %v", err)
+	}
+	if doc == nil {
+		t.Fatalf("parseUserData() = nil doc, want parsed document")
+	}
+	if len(doc.Users) != 1 {
+		t.Fatalf("len(doc.Users) = %d, want 1 non-default entry", len(doc.Users))
+	}
+	if doc.Users[0].Name != "root" {
+		t.Fatalf("doc.Users[0].Name = %q, want root", doc.Users[0].Name)
+	}
+}
+
 func TestParseUserDataRejectsUnsupportedExtendedForms(t *testing.T) {
 	tests := []struct {
 		name       string

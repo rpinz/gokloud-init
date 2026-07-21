@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -64,16 +65,17 @@ type discoveredSeed struct {
 }
 
 type cloudConfigDoc struct {
-	Network networkConfigV2 `yaml:"network"`
+	Network networkConfig `yaml:"network"`
 }
 
 type networkWrapper struct {
-	Network networkConfigV2 `yaml:"network"`
+	Network networkConfig `yaml:"network"`
 }
 
-type networkConfigV2 struct {
+type networkConfig struct {
 	Version   int                   `yaml:"version"`
 	Ethernets map[string]ethernetV2 `yaml:"ethernets"`
+	Config    []networkV1Entry      `yaml:"config"`
 }
 
 type ethernetV2 struct {
@@ -85,6 +87,22 @@ type ethernetV2 struct {
 
 type nameserverBlock struct {
 	Addresses []string `yaml:"addresses"`
+}
+
+type networkV1Entry struct {
+	Type           string            `yaml:"type"`
+	Name           string            `yaml:"name"`
+	Address        []string          `yaml:"address"`
+	DNSNameservers []string          `yaml:"dns_nameservers"`
+	Subnets        []networkV1Subnet `yaml:"subnets"`
+}
+
+type networkV1Subnet struct {
+	Type           string   `yaml:"type"`
+	Address        string   `yaml:"address"`
+	Netmask        string   `yaml:"netmask"`
+	Gateway        string   `yaml:"gateway"`
+	DNSNameservers []string `yaml:"dns_nameservers"`
 }
 
 type networkSettings struct {
@@ -300,8 +318,35 @@ func cidataDeviceCandidates(path string) []string {
 	if path == defaultCIDATADevice {
 		candidates = append(candidates, defaultCIDATADeviceAlt)
 		candidates = append(candidates, defaultCDROMDevice, defaultCDROMDeviceAlt)
+		candidates = append(candidates, globDeviceCandidates("/dev/sr*")...)
+		candidates = append(candidates, globDeviceCandidates("/dev/cdrom*")...)
 	}
-	return candidates
+	return dedupeStrings(candidates)
+}
+
+func globDeviceCandidates(pattern string) []string {
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return nil
+	}
+	return matches
+}
+
+func dedupeStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
 }
 
 func hasSeedData(dir string) (bool, error) {
@@ -330,7 +375,7 @@ func parseSeedNetwork(seedDir string) (*networkSettings, error) {
 	userDataPath := filepath.Join(seedDir, "user-data")
 	networkConfigPath := filepath.Join(seedDir, "network-config")
 
-	var fromUserData networkConfigV2
+	var fromUserData networkConfig
 	if b, err := os.ReadFile(userDataPath); err == nil {
 		var doc cloudConfigDoc
 		if err := yaml.Unmarshal(b, &doc); err != nil {
@@ -341,14 +386,14 @@ func parseSeedNetwork(seedDir string) (*networkSettings, error) {
 		return nil, fmt.Errorf("read %s: %w", userDataPath, err)
 	}
 
-	var selected networkConfigV2
+	var selected networkConfig
 	if isNetworkConfigPresent(fromUserData) {
 		selected = fromUserData
 	}
 
 	if b, err := os.ReadFile(networkConfigPath); err == nil {
 		var wrapped networkWrapper
-		var direct networkConfigV2
+		var direct networkConfig
 		if err := yaml.Unmarshal(b, &wrapped); err == nil && isNetworkConfigPresent(wrapped.Network) {
 			direct = wrapped.Network
 		} else if err := yaml.Unmarshal(b, &direct); err != nil {
@@ -367,14 +412,22 @@ func parseSeedNetwork(seedDir string) (*networkSettings, error) {
 	return buildNetworkSettings(selected)
 }
 
-func isNetworkConfigPresent(cfg networkConfigV2) bool {
-	return cfg.Version != 0 || len(cfg.Ethernets) > 0
+func isNetworkConfigPresent(cfg networkConfig) bool {
+	return cfg.Version != 0 || len(cfg.Ethernets) > 0 || len(cfg.Config) > 0
 }
 
-func buildNetworkSettings(cfg networkConfigV2) (*networkSettings, error) {
-	if cfg.Version != 0 && cfg.Version != 2 {
-		return nil, fmt.Errorf("unsupported network version %d (expected 2)", cfg.Version)
+func buildNetworkSettings(cfg networkConfig) (*networkSettings, error) {
+	switch cfg.Version {
+	case 0, 2:
+		return buildNetworkSettingsV2(cfg)
+	case 1:
+		return buildNetworkSettingsV1(cfg)
+	default:
+		return nil, fmt.Errorf("unsupported network version %d (expected 1 or 2)", cfg.Version)
 	}
+}
+
+func buildNetworkSettingsV2(cfg networkConfig) (*networkSettings, error) {
 	if len(cfg.Ethernets) == 0 {
 		return nil, errors.New("network config is present but has no ethernet interfaces")
 	}
@@ -420,6 +473,103 @@ func buildNetworkSettings(cfg networkConfigV2) (*networkSettings, error) {
 	}, nil
 }
 
+func buildNetworkSettingsV1(cfg networkConfig) (*networkSettings, error) {
+	entry, err := pickV1PhysicalInterface(cfg.Config)
+	if err != nil {
+		return nil, err
+	}
+	if len(entry.Subnets) == 0 {
+		return nil, fmt.Errorf("network v1 interface %q has no subnets", entry.Name)
+	}
+	for _, subnet := range entry.Subnets {
+		subnetType := strings.ToLower(strings.TrimSpace(subnet.Type))
+		switch subnetType {
+		case "dhcp", "dhcp4":
+			return &networkSettings{Mode: "dhcp"}, nil
+		case "static", "static4":
+			ip, netmask, err := parseV1StaticAddressAndNetmask(subnet.Address, subnet.Netmask)
+			if err != nil {
+				return nil, fmt.Errorf("network v1 interface %q static address/netmask is invalid: %w", entry.Name, err)
+			}
+			lease := staticLease{
+				IP:      ip,
+				Netmask: netmask,
+			}
+			if rawGateway := strings.TrimSpace(subnet.Gateway); rawGateway != "" {
+				gateway, err := parseIPv4Address(rawGateway)
+				if err != nil {
+					return nil, fmt.Errorf("network v1 interface %q gateway %q is invalid: %w", entry.Name, subnet.Gateway, err)
+				}
+				lease.Router = gateway
+			}
+			dns := v1GlobalNameservers(cfg.Config)
+			dns = append(dns, entry.DNSNameservers...)
+			dns = append(dns, subnet.DNSNameservers...)
+			lease.DNS, err = parseAndDedupeIPv4List(dns)
+			if err != nil {
+				return nil, fmt.Errorf("network v1 interface %q dns_nameservers is invalid: %w", entry.Name, err)
+			}
+			return &networkSettings{
+				Mode:  "static",
+				Lease: lease,
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("network v1 interface %q has no supported subnet types (expected dhcp/static)", entry.Name)
+}
+
+func pickV1PhysicalInterface(entries []networkV1Entry) (networkV1Entry, error) {
+	physical := make([]networkV1Entry, 0, len(entries))
+	for _, entry := range entries {
+		if strings.EqualFold(strings.TrimSpace(entry.Type), "physical") {
+			physical = append(physical, entry)
+		}
+	}
+	if len(physical) == 0 {
+		return networkV1Entry{}, errors.New("network v1 config has no physical interfaces")
+	}
+	for _, entry := range physical {
+		if strings.EqualFold(strings.TrimSpace(entry.Name), "eth0") {
+			return entry, nil
+		}
+	}
+	sort.SliceStable(physical, func(i, j int) bool {
+		return strings.TrimSpace(physical[i].Name) < strings.TrimSpace(physical[j].Name)
+	})
+	return physical[0], nil
+}
+
+func v1GlobalNameservers(entries []networkV1Entry) []string {
+	var dns []string
+	for _, entry := range entries {
+		if strings.EqualFold(strings.TrimSpace(entry.Type), "nameserver") {
+			dns = append(dns, entry.Address...)
+		}
+	}
+	return dns
+}
+
+func parseAndDedupeIPv4List(values []string) ([]string, error) {
+	var out []string
+	seen := map[string]struct{}{}
+	for _, raw := range values {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		ip, err := parseIPv4Address(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	return out, nil
+}
+
 func pickEthernet(m map[string]ethernetV2) (string, ethernetV2) {
 	if eth, ok := m["eth0"]; ok {
 		return "eth0", eth
@@ -459,6 +609,68 @@ func parseIPv4Address(raw string) (string, error) {
 		return "", errors.New("must be an IPv4 address")
 	}
 	return ip4.String(), nil
+}
+
+func parseV1StaticAddressAndNetmask(rawAddress, rawNetmask string) (string, string, error) {
+	address := strings.TrimSpace(rawAddress)
+	netmask := strings.TrimSpace(rawNetmask)
+	if address == "" {
+		return "", "", errors.New("address must not be empty")
+	}
+	if strings.Contains(address, "/") {
+		ip, cidrNetmask, err := parseIPv4CIDR(address)
+		if err != nil {
+			return "", "", err
+		}
+		if netmask == "" {
+			return ip, cidrNetmask, nil
+		}
+		parsedNetmask, err := parseIPv4Netmask(netmask)
+		if err != nil {
+			return "", "", err
+		}
+		if parsedNetmask != cidrNetmask {
+			return "", "", fmt.Errorf("netmask %q does not match address prefix in %q", rawNetmask, rawAddress)
+		}
+		return ip, parsedNetmask, nil
+	}
+	ip, err := parseIPv4Address(address)
+	if err != nil {
+		return "", "", err
+	}
+	if netmask == "" {
+		return "", "", errors.New("netmask is required when static address is not CIDR")
+	}
+	parsedNetmask, err := parseIPv4Netmask(netmask)
+	if err != nil {
+		return "", "", err
+	}
+	return ip, parsedNetmask, nil
+}
+
+func parseIPv4Netmask(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", errors.New("netmask must not be empty")
+	}
+	if !strings.Contains(value, ".") {
+		prefixBits, err := strconv.Atoi(value)
+		if err != nil || prefixBits < 0 || prefixBits > 32 {
+			return "", errors.New("netmask prefix must be an integer in [0,32]")
+		}
+		mask := net.CIDRMask(prefixBits, 32)
+		return net.IP(mask).String(), nil
+	}
+	maskIP, err := parseIPv4Address(value)
+	if err != nil {
+		return "", err
+	}
+	mask := net.IPMask(net.ParseIP(maskIP).To4())
+	ones, bits := mask.Size()
+	if bits != 32 || (ones == 0 && bits == 0 && maskIP != "0.0.0.0") {
+		return "", errors.New("netmask must be a contiguous IPv4 mask")
+	}
+	return maskIP, nil
 }
 
 func readMode(path string) (string, error) {

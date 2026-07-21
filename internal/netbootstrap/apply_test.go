@@ -297,6 +297,324 @@ ethernets:
 	}
 }
 
+func TestNetworkConfigV1StaticApplied(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: nameserver
+    address:
+      - 9.9.9.9
+  - type: physical
+    name: eth0
+    subnets:
+      - type: static
+        address: 10.99.254.88
+        netmask: 255.255.255.0
+        gateway: 10.99.254.1
+        dns_nameservers:
+          - 10.99.254.120
+          - 9.9.9.9
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	leasePath := filepath.Join(root, "perm", "network", "static-dhcp-lease.json")
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Mode != "static" {
+		t.Fatalf("result.Mode = %q, want static", result.Mode)
+	}
+	leaseRaw, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("ReadFile(static lease): %v", err)
+	}
+	leaseText := string(leaseRaw)
+	if !strings.Contains(leaseText, `"IP": "10.99.254.88"`) {
+		t.Fatalf("lease missing IP: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"Netmask": "255.255.255.0"`) {
+		t.Fatalf("lease missing netmask: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"Router": "10.99.254.1"`) {
+		t.Fatalf("lease missing router: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"DNS": [`) ||
+		!strings.Contains(leaseText, `"10.99.254.120"`) ||
+		!strings.Contains(leaseText, `"9.9.9.9"`) {
+		t.Fatalf("lease missing DNS values: %s", leaseText)
+	}
+}
+
+func TestNetworkConfigV1StaticWithMACAndNameserverEntry(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: physical
+    name: eth0
+    mac_address: 'bc:24:11:43:4d:ef'
+    subnets:
+      - type: static
+        address: '10.99.254.88'
+        netmask: '255.255.255.0'
+        gateway: '10.99.254.1'
+  - type: nameserver
+    address:
+      - '1.1.1.1'
+      - '8.8.8.8'
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	leasePath := filepath.Join(root, "perm", "network", "static-dhcp-lease.json")
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Mode != "static" {
+		t.Fatalf("result.Mode = %q, want static", result.Mode)
+	}
+	leaseRaw, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("ReadFile(static lease): %v", err)
+	}
+	leaseText := string(leaseRaw)
+	if !strings.Contains(leaseText, `"IP": "10.99.254.88"`) {
+		t.Fatalf("lease missing IP: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"Netmask": "255.255.255.0"`) {
+		t.Fatalf("lease missing netmask: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"Router": "10.99.254.1"`) {
+		t.Fatalf("lease missing router: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"1.1.1.1"`) || !strings.Contains(leaseText, `"8.8.8.8"`) {
+		t.Fatalf("lease missing nameservers: %s", leaseText)
+	}
+}
+
+func TestNetworkConfigV1StaticCIDRAddressWithoutNetmask(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: static
+        address: '10.99.254.88/24'
+        gateway: '10.99.254.1'
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	leasePath := filepath.Join(root, "perm", "network", "static-dhcp-lease.json")
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Mode != "static" {
+		t.Fatalf("result.Mode = %q, want static", result.Mode)
+	}
+	leaseRaw, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("ReadFile(static lease): %v", err)
+	}
+	leaseText := string(leaseRaw)
+	if !strings.Contains(leaseText, `"IP": "10.99.254.88"`) {
+		t.Fatalf("lease missing IP: %s", leaseText)
+	}
+	if !strings.Contains(leaseText, `"Netmask": "255.255.255.0"`) {
+		t.Fatalf("lease missing netmask from CIDR: %s", leaseText)
+	}
+}
+
+func TestNetworkConfigV1StaticPrefixNetmask(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: static
+        address: '10.99.254.88'
+        netmask: '24'
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	leasePath := filepath.Join(root, "perm", "network", "static-dhcp-lease.json")
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Mode != "static" {
+		t.Fatalf("result.Mode = %q, want static", result.Mode)
+	}
+	leaseRaw, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("ReadFile(static lease): %v", err)
+	}
+	leaseText := string(leaseRaw)
+	if !strings.Contains(leaseText, `"Netmask": "255.255.255.0"`) {
+		t.Fatalf("lease missing netmask from prefix: %s", leaseText)
+	}
+}
+
+func TestNetworkConfigV1StaticCIDRAndMismatchedNetmaskRejected(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: static
+        address: '10.99.254.88/24'
+        netmask: '255.255.0.0'
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	_, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         filepath.Join(root, "perm", "network", "mode"),
+		StaticLeasePath:  filepath.Join(root, "perm", "network", "static-dhcp-lease.json"),
+	})
+	if err == nil {
+		t.Fatalf("Apply() error = nil, want mismatched netmask error")
+	}
+	if !strings.Contains(err.Error(), "does not match address prefix") {
+		t.Fatalf("Apply() error = %v, want mismatch error", err)
+	}
+}
+
+func TestNetworkConfigV1DHCPApplied(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: physical
+    name: eth0
+    subnets:
+      - type: dhcp
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	leasePath := filepath.Join(root, "perm", "network", "static-dhcp-lease.json")
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Mode != "dhcp" {
+		t.Fatalf("result.Mode = %q, want dhcp", result.Mode)
+	}
+	if _, err := os.Stat(leasePath); !os.IsNotExist(err) {
+		t.Fatalf("expected no static lease file for dhcp mode, err=%v", err)
+	}
+}
+
+func TestNetworkConfigV1DHCPWithMACAndNameserverEntry(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatalf("MkdirAll(seed): %v", err)
+	}
+	networkConfig := `version: 1
+config:
+  - type: physical
+    name: eth0
+    mac_address: 'bc:24:11:43:4d:ef'
+    subnets:
+      - type: dhcp4
+  - type: nameserver
+    address:
+      - '1.1.1.1'
+      - '8.8.8.8'
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatalf("WriteFile(network-config): %v", err)
+	}
+
+	modePath := filepath.Join(root, "perm", "network", "mode")
+	leasePath := filepath.Join(root, "perm", "network", "static-dhcp-lease.json")
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Mode != "dhcp" {
+		t.Fatalf("result.Mode = %q, want dhcp", result.Mode)
+	}
+	if _, err := os.Stat(leasePath); !os.IsNotExist(err) {
+		t.Fatalf("expected no static lease file for dhcp mode, err=%v", err)
+	}
+}
+
 func TestApplyRejectsUnsupportedPersistedMode(t *testing.T) {
 	root := t.TempDir()
 	modePath := filepath.Join(root, "perm", "network", "mode")
@@ -391,18 +709,22 @@ network:
 
 func TestCIDATADeviceCandidatesDefault(t *testing.T) {
 	got := cidataDeviceCandidates(defaultCIDATADevice)
-	want := []string{
+	required := []string{
 		defaultCIDATADevice,
 		defaultCIDATADeviceAlt,
 		defaultCDROMDevice,
 		defaultCDROMDeviceAlt,
 	}
-	if len(got) != len(want) {
-		t.Fatalf("len(candidates) = %d, want %d (%v)", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("candidates[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+	for _, want := range required {
+		found := false
+		for _, candidate := range got {
+			if candidate == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing candidate %q in %v", want, got)
 		}
 	}
 }
