@@ -23,7 +23,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
 	var (
-		iface                = flag.String("interface", "eth0", "network interface name for DHCP/static setup")
+		iface                = flag.String("interface", "", "network interface name (default: cloud-init configuration, otherwise eth0)")
 		modePath             = flag.String("mode_path", "/perm/network/mode", "path to persisted network mode file")
 		staticConfigPath     = flag.String("static_network_config", "/perm/network/static-dhcp-lease.json", "path to static lease JSON file")
 		seedDir              = flag.String("seed_dir", "/perm/cloud-init", "cloud-init seed directory")
@@ -61,12 +61,13 @@ func main() {
 		result = netbootstrap.Result{Mode: "dhcp"}
 	}
 
-	resolvedIface, usedFallback, err := resolveInterfaceName(*iface, net.Interfaces)
+	requestedIface := requestedInterface(*iface, result.Interface)
+	resolvedIface, usedFallback, err := resolveInterfaceName(requestedIface, net.Interfaces)
 	if err != nil {
 		log.Fatalf("resolve network interface: %v", err)
 	}
 	if usedFallback {
-		log.Printf("gokloud-init interface %q not found, falling back to %q", *iface, resolvedIface)
+		log.Printf("gokloud-init interface %q not found, falling back to %q", requestedIface, resolvedIface)
 	}
 
 	args, effectiveMode, err := buildDHCPExecArgs(resolvedIface, *extraRoutePriority, result.Mode, *staticConfigPath)
@@ -301,4 +302,11 @@ func buildDHCPExecArgs(iface string, extraRoutePriority int, mode, staticConfigP
 	default:
 		return nil, "", fmt.Errorf("unsupported resolved network mode %q", mode)
 	}
+}
+
+func requestedInterface(cliInterface, configuredInterface string) string {
+	if cliInterface = strings.TrimSpace(cliInterface); cliInterface != "" {
+		return cliInterface
+	}
+	return strings.TrimSpace(configuredInterface)
 }

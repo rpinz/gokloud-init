@@ -106,6 +106,29 @@ func TestApplyReappliesPersistedTimezoneWithoutSeed(t *testing.T) {
 	}
 }
 
+func TestApplyTimezoneFromState(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stateDir, timezoneFile), []byte("UTC\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var applied string
+	prevApplyTimezone := applyTimezoneSetting
+	applyTimezoneSetting = func(location string) error {
+		applied = location
+		return nil
+	}
+	t.Cleanup(func() {
+		applyTimezoneSetting = prevApplyTimezone
+	})
+
+	if err := ApplyTimezoneFromState(stateDir); err != nil {
+		t.Fatalf("ApplyTimezoneFromState() error = %v", err)
+	}
+	if applied != "UTC" {
+		t.Fatalf("applied timezone = %q, want UTC", applied)
+	}
+}
+
 func TestNormalizeTimezone(t *testing.T) {
 	location, err := normalizeTimezone(" UTC ")
 	if err != nil {

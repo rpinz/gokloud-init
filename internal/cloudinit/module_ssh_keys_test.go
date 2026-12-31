@@ -3,6 +3,7 @@ package cloudinit
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -278,7 +279,7 @@ ssh:
 		t.Fatalf("WriteFile(user-data): %v", err)
 	}
 
-	managedPath := filepath.Join(root, "managed", "authorized_keys")
+	managedPath := filepath.Join(root, "managed", ".ssh", "authorized_keys")
 	if err := os.MkdirAll(filepath.Dir(managedPath), 0o700); err != nil {
 		t.Fatalf("MkdirAll(managedPath): %v", err)
 	}
@@ -288,6 +289,12 @@ ssh:
 	if err := writeFileAtomic(filepath.Join(stateDir, sshTargetsFile), []byte(managedPath+"\n"), 0o600); err != nil {
 		t.Fatalf("write ssh target state: %v", err)
 	}
+
+	prevAllowed := allowedSSHHomePrefixes
+	allowedSSHHomePrefixes = []string{root}
+	t.Cleanup(func() {
+		allowedSSHHomePrefixes = prevAllowed
+	})
 
 	lookupCalls := 0
 	prevLookup := lookupSSHUserAccount
@@ -325,6 +332,167 @@ ssh:
 	}
 	if enabled {
 		t.Fatalf("ReadSSHState() = enabled, want disabled")
+	}
+}
+
+func TestApplySSHDisableStillDisablesWithInvalidKey(t *testing.T) {
+	root := t.TempDir()
+	seedDir := filepath.Join(root, "seed")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userData := `#cloud-config
+ssh:
+  enabled: false
+ssh_authorized_keys:
+  - not-a-valid-key
+`
+	if err := os.WriteFile(filepath.Join(seedDir, "user-data"), []byte(userData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Apply(Options{
+		SeedDir:          seedDir,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		StateDir:         stateDir,
+	})
+	if err == nil || !strings.Contains(err.Error(), "key") {
+		t.Fatalf("Apply() error = %v, want invalid key error after disabling SSH", err)
+	}
+	enabled, err := ReadSSHState(stateDir)
+	if err != nil {
+		t.Fatalf("ReadSSHState() error = %v", err)
+	}
+	if enabled {
+		t.Fatal("ReadSSHState() = enabled, want disabled despite invalid key")
+	}
+}
+
+func TestApplySSHDisableRejectsInjectedTargets(t *testing.T) {
+	root := t.TempDir()
+	allowed := filepath.Join(root, "perm")
+	stateDir := filepath.Join(allowed, "state")
+	seedDir := filepath.Join(root, "seed")
+	valid := filepath.Join(allowed, "home", ".ssh", "authorized_keys")
+	external := filepath.Join(root, "etc", "sudoers")
+	externalKeys := filepath.Join(root, "outside", ".ssh", "authorized_keys")
+	sibling := filepath.Join(root, "perm-other", ".ssh", "authorized_keys")
+	wrongName := filepath.Join(allowed, "home", ".ssh", "other")
+	for _, path := range []string{valid, external, externalKeys, sibling, wrongName} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("preserve"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "outside"), filepath.Join(allowed, "link")); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(allowed, "link", ".ssh", "authorized_keys")
+	traversal := allowed + "/../outside/.ssh/authorized_keys"
+	data := fmt.Sprintf(`#cloud-config
+write_files:
+  - path: %s
+    content: |
+      %s
+      %s
+      %s
+      %s
+      %s
+      %s
+      %s
+ssh:
+  enabled: false
+`, filepath.Join(stateDir, sshTargetsFile), valid, external, externalKeys, sibling, wrongName, linked, traversal)
+	if err := os.WriteFile(filepath.Join(seedDir, "user-data"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevHomes, prevWrites := allowedSSHHomePrefixes, allowedWritePrefixes
+	allowedSSHHomePrefixes, allowedWritePrefixes = []string{allowed}, []string{allowed}
+	t.Cleanup(func() {
+		allowedSSHHomePrefixes, allowedWritePrefixes = prevHomes, prevWrites
+	})
+
+	_, err := Apply(Options{SeedDir: seedDir, CIDATADevicePath: filepath.Join(root, "missing"), StateDir: stateDir})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if _, err := os.Lstat(valid); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("valid target still exists or stat failed: %v", err)
+	}
+	for _, path := range []string{external, externalKeys, sibling, wrongName} {
+		content, err := os.ReadFile(path)
+		if err != nil || string(content) != "preserve" {
+			t.Errorf("injected target %q changed: content %q, error %v", path, content, err)
+		}
+	}
+}
+
+func TestApplySSHRejectsSymlinkedSSHDirectory(t *testing.T) {
+	root := t.TempDir()
+	seedDir := filepath.Join(root, "seed")
+	stateDir := filepath.Join(root, "state")
+	permDir := filepath.Join(root, "perm")
+	rootHome := filepath.Join(permDir, "home", "root")
+	outsideSSHDir := filepath.Join(root, "outside", ".ssh")
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rootHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideSSHDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideKeys := filepath.Join(outsideSSHDir, "authorized_keys")
+	if err := os.WriteFile(outsideKeys, []byte("preserve\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSSHDir, filepath.Join(rootHome, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
+	userData := `#cloud-config
+ssh:
+  enabled: true
+ssh_authorized_keys:
+  - ssh-ed25519 ` + base64.StdEncoding.EncodeToString([]byte("test-key")) + ` root@example
+`
+	if err := os.WriteFile(filepath.Join(seedDir, "user-data"), []byte(userData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prevAllowed := allowedSSHHomePrefixes
+	allowedSSHHomePrefixes = []string{permDir}
+	t.Cleanup(func() {
+		allowedSSHHomePrefixes = prevAllowed
+	})
+	prevLookup := lookupSSHUserAccount
+	lookupSSHUserAccount = func(name string) (sshUserAccount, error) {
+		return sshUserAccount{Name: name, UID: os.Getuid(), GID: os.Getgid(), HomeDir: rootHome}, nil
+	}
+	t.Cleanup(func() {
+		lookupSSHUserAccount = prevLookup
+	})
+
+	_, err := Apply(Options{
+		SeedDir:          seedDir,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		StateDir:         stateDir,
+	})
+	if err == nil {
+		t.Fatal("Apply() error = nil, want symlinked .ssh rejection")
+	}
+	content, err := os.ReadFile(outsideKeys)
+	if err != nil {
+		t.Fatalf("ReadFile(outside authorized_keys): %v", err)
+	}
+	if string(content) != "preserve\n" {
+		t.Fatalf("outside authorized_keys = %q, want unchanged", content)
 	}
 }
 

@@ -166,6 +166,15 @@ func TestBuildDHCPExecArgs(t *testing.T) {
 	})
 }
 
+func TestRequestedInterface(t *testing.T) {
+	if got := requestedInterface("", "eth1"); got != "eth1" {
+		t.Fatalf("requestedInterface(\"\") = %q, want configured eth1", got)
+	}
+	if got := requestedInterface("eth0", "eth1"); got != "eth0" {
+		t.Fatalf("requestedInterface(cli eth0) = %q, want explicit CLI value", got)
+	}
+}
+
 func TestResolveInterfaceName(t *testing.T) {
 	t.Run("uses requested interface when present", func(t *testing.T) {
 		ifaces := []net.Interface{

@@ -65,6 +65,10 @@ func applyPersistedTimezone(opts Options) error {
 	return nil
 }
 
+func ApplyTimezoneFromState(stateDir string) error {
+	return applyPersistedTimezone(Options{StateDir: stateDir})
+}
+
 func ReadTimezoneState(stateDir string) (string, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		stateDir = DefaultStateDir

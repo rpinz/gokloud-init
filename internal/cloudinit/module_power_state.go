@@ -65,10 +65,15 @@ func (powerStateHandler) Apply(ctx *ModuleContext) error {
 		return errors.New("power_state_change runner is not configured")
 	}
 
+	if req.Delay > 0 {
+		sleepBeforePowerOp(req.Delay)
+	}
+	action := req
+	action.Delay = 0
 	if err := markPowerStateDispatched(ctx.Options, req); err != nil {
 		return err
 	}
-	if err := runPowerStateAction(req); err != nil {
+	if err := runPowerStateAction(action); err != nil {
 		_ = clearPowerStateDispatched(ctx.Options)
 		return err
 	}

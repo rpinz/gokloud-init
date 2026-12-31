@@ -64,6 +64,73 @@ network:
 	}
 }
 
+func TestApplyDoesNotCommitStaticModeWhenLeaseWriteFails(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	userData := `#cloud-config
+network:
+  version: 2
+  ethernets:
+    eth1:
+      addresses:
+        - 10.1.2.3/24
+`
+	if err := os.WriteFile(filepath.Join(seed, "user-data"), []byte(userData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modePath := filepath.Join(root, "network", "mode")
+	leasePath := filepath.Join(root, "blocked-lease")
+	if err := os.Mkdir(leasePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  leasePath,
+	}); err == nil {
+		t.Fatal("Apply() error = nil, want static lease write failure")
+	}
+	if _, err := os.Stat(modePath); !os.IsNotExist(err) {
+		t.Fatalf("mode file exists after failed lease write, stat error = %v", err)
+	}
+}
+
+func TestApplyReturnsConfiguredNetworkInterface(t *testing.T) {
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seed, "user-data"), []byte("#cloud-config\nnetwork: [invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	networkConfig := `version: 2
+ethernets:
+  eth1:
+    dhcp4: true
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         filepath.Join(root, "network", "mode"),
+		StaticLeasePath:  filepath.Join(root, "network", "lease.json"),
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Interface != "eth1" || result.Mode != "dhcp" {
+		t.Fatalf("Apply() result = %#v, want DHCP on eth1", result)
+	}
+}
+
 func TestApplyDefaultsToDHCPWhenNoSeed(t *testing.T) {
 	root := t.TempDir()
 	modePath := filepath.Join(root, "perm", "network", "mode")
@@ -136,6 +203,42 @@ network:
 	}
 	if _, err := os.Stat(leasePath); !os.IsNotExist(err) {
 		t.Fatalf("static lease should not be created when mode already exists, err=%v", err)
+	}
+}
+
+func TestApplyPreservesConfiguredInterfaceWithExistingMode(t *testing.T) {
+	root := t.TempDir()
+	modePath := filepath.Join(root, "network", "mode")
+	if err := os.MkdirAll(filepath.Dir(modePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modePath, []byte("dhcp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seed := filepath.Join(root, "seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	networkConfig := `version: 2
+ethernets:
+  eth1:
+    dhcp4: true
+`
+	if err := os.WriteFile(filepath.Join(seed, "network-config"), []byte(networkConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := Apply(Options{
+		SeedDir:          seed,
+		CIDATADevicePath: filepath.Join(root, "missing-cidata"),
+		ModePath:         modePath,
+		StaticLeasePath:  filepath.Join(root, "network", "lease.json"),
+	})
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if result.Applied || result.Mode != "dhcp" || result.Interface != "eth1" {
+		t.Fatalf("Apply() result = %#v, want preserved DHCP mode and configured eth1", result)
 	}
 }
 
@@ -294,6 +397,16 @@ ethernets:
 	}
 	if result.Mode != "static" {
 		t.Fatalf("result.Mode = %q, want static", result.Mode)
+	}
+}
+
+func TestParseSeedNetworkRejectsMalformedWrappedConfig(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "network-config"), []byte("network: invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseSeedNetwork(root); err == nil || !strings.Contains(err.Error(), "network-config") {
+		t.Fatalf("parseSeedNetwork() error = %v, want malformed wrapper error", err)
 	}
 }
 

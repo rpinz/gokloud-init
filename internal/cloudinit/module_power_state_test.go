@@ -192,6 +192,50 @@ func TestPowerStateHandlerUsesDispatchMarkerForAntiRepeat(t *testing.T) {
 	}
 }
 
+func TestPowerStateHandlerWaitsBeforeDispatchMarker(t *testing.T) {
+	opts := Options{StateDir: t.TempDir()}
+	doc := cloudConfigDoc{PowerStateChange: &powerStateSpec{Mode: "reboot", Delay: "5"}}
+	var waited time.Duration
+	prevSleep := sleepBeforePowerOp
+	sleepBeforePowerOp = func(delay time.Duration) {
+		waited = delay
+		dispatched, err := isPowerStateDispatched(opts)
+		if err != nil {
+			t.Errorf("isPowerStateDispatched() during delay: %v", err)
+		}
+		if dispatched {
+			t.Error("dispatch marker exists before delay completes")
+		}
+	}
+	t.Cleanup(func() {
+		sleepBeforePowerOp = prevSleep
+	})
+
+	var runnerDelay time.Duration
+	prevRunner := runPowerStateAction
+	runPowerStateAction = func(req powerStateRequest) error {
+		runnerDelay = req.Delay
+		return nil
+	}
+	t.Cleanup(func() {
+		runPowerStateAction = prevRunner
+	})
+
+	if err := (powerStateHandler{}).Apply(NewModuleContext(opts, doc, &Result{})); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if waited != 5*time.Second {
+		t.Fatalf("waited %s, want 5s", waited)
+	}
+	if runnerDelay != 0 {
+		t.Fatalf("runner delay = %s, want 0 after handler delay", runnerDelay)
+	}
+	dispatched, err := isPowerStateDispatched(opts)
+	if err != nil || !dispatched {
+		t.Fatalf("dispatched marker = %t, error = %v, want true", dispatched, err)
+	}
+}
+
 func TestPowerStateHandlerClearsDispatchMarkerOnRunnerFailure(t *testing.T) {
 	root := t.TempDir()
 	opts := Options{StateDir: filepath.Join(root, "state")}

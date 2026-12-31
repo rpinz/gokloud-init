@@ -19,6 +19,10 @@ func main() {
 	)
 	flag.Parse()
 
+	if err := cloudinit.ApplyTimezoneFromState(*stateDir); err != nil {
+		log.Fatalf("apply persisted timezone: %v", err)
+	}
+
 	disabled, err := sshStartupDisabled(*stateDir)
 	if err != nil {
 		log.Fatalf("resolve ssh startup state: %v", err)

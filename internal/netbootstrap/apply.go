@@ -47,9 +47,10 @@ type Options struct {
 }
 
 type Result struct {
-	Source  string
-	Mode    string
-	Applied bool
+	Source    string
+	Mode      string
+	Interface string
+	Applied   bool
 }
 
 type Seed struct {
@@ -106,8 +107,9 @@ type networkV1Subnet struct {
 }
 
 type networkSettings struct {
-	Mode  string
-	Lease staticLease
+	Mode      string
+	Interface string
+	Lease     staticLease
 }
 
 type staticLease struct {
@@ -148,11 +150,8 @@ func Apply(opts Options) (Result, error) {
 			return Result{}, err
 		}
 		if settings != nil {
+			result.Interface = settings.Interface
 			if currentMode == "" || opts.SeedNetworkAuthoritative {
-				result.Mode = settings.Mode
-				if err := writeMode(opts.ModePath, settings.Mode); err != nil {
-					return Result{}, err
-				}
 				if settings.Mode == "static" {
 					if err := writeStaticLease(opts.StaticLeasePath, settings.Lease); err != nil {
 						return Result{}, err
@@ -160,6 +159,10 @@ func Apply(opts Options) (Result, error) {
 				} else if err := removeFileIfExists(opts.StaticLeasePath); err != nil {
 					return Result{}, err
 				}
+				if err := writeMode(opts.ModePath, settings.Mode); err != nil {
+					return Result{}, err
+				}
+				result.Mode = settings.Mode
 				result.Applied = true
 			}
 			return result, nil
@@ -376,14 +379,16 @@ func parseSeedNetwork(seedDir string) (*networkSettings, error) {
 	networkConfigPath := filepath.Join(seedDir, "network-config")
 
 	var fromUserData networkConfig
+	var userDataErr error
 	if b, err := os.ReadFile(userDataPath); err == nil {
 		var doc cloudConfigDoc
-		if err := yaml.Unmarshal(b, &doc); err != nil {
-			return nil, fmt.Errorf("parse %s: %w", userDataPath, err)
+		if parseErr := yaml.Unmarshal(b, &doc); parseErr != nil {
+			userDataErr = fmt.Errorf("parse %s: %w", userDataPath, parseErr)
+		} else {
+			fromUserData = doc.Network
 		}
-		fromUserData = doc.Network
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read %s: %w", userDataPath, err)
+		userDataErr = fmt.Errorf("read %s: %w", userDataPath, err)
 	}
 
 	var selected networkConfig
@@ -392,10 +397,17 @@ func parseSeedNetwork(seedDir string) (*networkSettings, error) {
 	}
 
 	if b, err := os.ReadFile(networkConfigPath); err == nil {
-		var wrapped networkWrapper
+		var topLevel map[string]yaml.Node
+		if err := yaml.Unmarshal(b, &topLevel); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", networkConfigPath, err)
+		}
 		var direct networkConfig
-		if err := yaml.Unmarshal(b, &wrapped); err == nil && isNetworkConfigPresent(wrapped.Network) {
-			direct = wrapped.Network
+		if _, wrapped := topLevel["network"]; wrapped {
+			var wrapper networkWrapper
+			if err := yaml.Unmarshal(b, &wrapper); err != nil {
+				return nil, fmt.Errorf("parse %s: %w", networkConfigPath, err)
+			}
+			direct = wrapper.Network
 		} else if err := yaml.Unmarshal(b, &direct); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", networkConfigPath, err)
 		}
@@ -407,6 +419,9 @@ func parseSeedNetwork(seedDir string) (*networkSettings, error) {
 	}
 
 	if !isNetworkConfigPresent(selected) {
+		if userDataErr != nil {
+			return nil, userDataErr
+		}
 		return nil, nil
 	}
 	return buildNetworkSettings(selected)
@@ -436,7 +451,7 @@ func buildNetworkSettingsV2(cfg networkConfig) (*networkSettings, error) {
 
 	if len(eth.Addresses) == 0 {
 		if hasDHCP {
-			return &networkSettings{Mode: "dhcp"}, nil
+			return &networkSettings{Mode: "dhcp", Interface: name}, nil
 		}
 		return nil, fmt.Errorf("ethernet %s has neither dhcp4 nor addresses", name)
 	}
@@ -468,8 +483,9 @@ func buildNetworkSettingsV2(cfg networkConfig) (*networkSettings, error) {
 		lease.DNS = append(lease.DNS, dns)
 	}
 	return &networkSettings{
-		Mode:  "static",
-		Lease: lease,
+		Mode:      "static",
+		Interface: name,
+		Lease:     lease,
 	}, nil
 }
 
@@ -485,7 +501,7 @@ func buildNetworkSettingsV1(cfg networkConfig) (*networkSettings, error) {
 		subnetType := strings.ToLower(strings.TrimSpace(subnet.Type))
 		switch subnetType {
 		case "dhcp", "dhcp4":
-			return &networkSettings{Mode: "dhcp"}, nil
+			return &networkSettings{Mode: "dhcp", Interface: entry.Name}, nil
 		case "static", "static4":
 			ip, netmask, err := parseV1StaticAddressAndNetmask(subnet.Address, subnet.Netmask)
 			if err != nil {
@@ -510,8 +526,9 @@ func buildNetworkSettingsV1(cfg networkConfig) (*networkSettings, error) {
 				return nil, fmt.Errorf("network v1 interface %q dns_nameservers is invalid: %w", entry.Name, err)
 			}
 			return &networkSettings{
-				Mode:  "static",
-				Lease: lease,
+				Mode:      "static",
+				Interface: entry.Name,
+				Lease:     lease,
 			}, nil
 		}
 	}

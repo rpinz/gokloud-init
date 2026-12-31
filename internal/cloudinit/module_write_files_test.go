@@ -182,3 +182,104 @@ func TestOpenFileNoFollowRejectsSymlinkTarget(t *testing.T) {
 		t.Fatalf("openFileNoFollow() error = %v, want ELOOP-like error", err)
 	}
 }
+
+func TestWriteFileAtomicNoFollowRejectsSwappedParentSymlink(t *testing.T) {
+	root := t.TempDir()
+	permDir := filepath.Join(root, "perm")
+	parent := filepath.Join(permDir, "parent")
+	outsideDir := filepath.Join(root, "outside")
+	for _, dir := range []string{parent, outsideDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prevAllowed := allowedWritePrefixes
+	allowedWritePrefixes = []string{permDir}
+	t.Cleanup(func() {
+		allowedWritePrefixes = prevAllowed
+	})
+
+	path, err := sanitizeWritePath(filepath.Join(parent, "payload"))
+	if err != nil {
+		t.Fatalf("sanitizeWritePath() error = %v", err)
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomicNoFollow(path, []byte("forbidden"), 0o600); err == nil {
+		t.Fatal("writeFileAtomicNoFollow() error = nil, want swapped-parent rejection")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "payload")); !os.IsNotExist(err) {
+		t.Fatalf("outside payload exists or stat error unexpected: %v", err)
+	}
+}
+
+func TestWriteConfiguredFileAppendAppliesPermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(path, []byte("existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	item := writeFileItem{
+		Path:        path,
+		Content:     "appended\n",
+		Permissions: "0600",
+		Append:      true,
+	}
+	prevAllowed := allowedWritePrefixes
+	allowedWritePrefixes = []string{dir}
+	t.Cleanup(func() {
+		allowedWritePrefixes = prevAllowed
+	})
+
+	if err := writeConfiguredFile(item); err != nil {
+		t.Fatalf("writeConfiguredFile() error = %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %#o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestWriteFilesAppendIsNotRepeatedAfterLaterFailure(t *testing.T) {
+	root := t.TempDir()
+	permDir := filepath.Join(root, "perm")
+	target := filepath.Join(permDir, "existing.txt")
+	if err := os.MkdirAll(permDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevAllowed := allowedWritePrefixes
+	allowedWritePrefixes = []string{permDir}
+	t.Cleanup(func() {
+		allowedWritePrefixes = prevAllowed
+	})
+
+	doc := cloudConfigDoc{WriteFiles: []writeFileItem{
+		{Path: target, Content: "once\n", Append: true},
+		{Path: filepath.Join(root, "outside.txt"), Content: "invalid"},
+	}}
+	opts := Options{StateDir: filepath.Join(root, "state")}
+	handler := writeFilesHandler{}
+	for attempt := 0; attempt < 2; attempt++ {
+		err := handler.Apply(NewModuleContext(opts, doc, &Result{}))
+		if err == nil {
+			t.Fatal("Apply() error = nil, want later path validation failure")
+		}
+	}
+	content, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "existing\nonce\n" {
+		t.Fatalf("appended content = %q, want one append", content)
+	}
+}

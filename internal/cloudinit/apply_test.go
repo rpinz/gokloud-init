@@ -141,6 +141,7 @@ power_state_change:
 	prevFormat := formatStorageFilesystem
 	prevApplyTimezone := applyTimezoneSetting
 	prevPowerRunner := runPowerStateAction
+	stubMountOperations(t, map[string]bool{})
 	var probeCalls, formatCalls, powerCalls int
 	var timezoneCalls []string
 	probeStorageFilesystem = func(device string) (storageFilesystemProbe, error) {
