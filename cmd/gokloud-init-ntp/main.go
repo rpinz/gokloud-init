@@ -19,6 +19,10 @@ func main() {
 	)
 	flag.Parse()
 
+	if err := cloudinit.ApplyTimezoneFromState(*stateDir); err != nil {
+		log.Fatalf("apply persisted timezone: %v", err)
+	}
+
 	args, disabled, err := resolveNTPExecArgs(*stateDir, flag.Args())
 	if err != nil {
 		log.Fatalf("resolve ntp startup state: %v", err)

@@ -71,6 +71,11 @@ func TestBuildMountEntriesRejectsUnsafeForms(t *testing.T) {
 			mounts:     [][]any{{"UUID=data disk", "/perm/data", "ext4", "defaults", "0", "2"}},
 			wantErrSub: `must not contain whitespace`,
 		},
+		{
+			name:       "target-whitespace",
+			mounts:     [][]any{{"UUID=data", "/perm/data dir", "ext4", "defaults", "0", "2"}},
+			wantErrSub: `must not contain whitespace`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -87,6 +92,8 @@ func TestBuildMountEntriesRejectsUnsafeForms(t *testing.T) {
 }
 
 func TestMountsHandlerReconcilesStateIdempotently(t *testing.T) {
+	mounted := map[string]bool{}
+	mountCalls := stubMountOperations(t, mounted)
 	stateDir := filepath.Join(t.TempDir(), "state")
 	opts := Options{StateDir: stateDir}
 	doc := cloudConfigDoc{
@@ -128,7 +135,10 @@ func TestMountsHandlerReconcilesStateIdempotently(t *testing.T) {
 		t.Fatalf("second run ModulesApplied = %v, want none", second.ModulesApplied)
 	}
 
-	if err := os.WriteFile(statePath, []byte("tampered\n"), 0o644); err != nil {
+	for target := range mounted {
+		mounted[target] = false
+	}
+	if err := os.WriteFile(statePath, []byte("UUID=logs\t/perm/logs\text4\tdefaults,nosuid,nodev,nofail\t0\t2\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(tampered): %v", err)
 	}
 	third := &Result{}
@@ -144,6 +154,9 @@ func TestMountsHandlerReconcilesStateIdempotently(t *testing.T) {
 	}
 	if string(raw) != wantState {
 		t.Fatalf("reconciled state content = %q, want %q", string(raw), wantState)
+	}
+	if *mountCalls != 4 {
+		t.Fatalf("mount calls = %d, want four after unmounting and reconciling", *mountCalls)
 	}
 }
 
@@ -197,10 +210,11 @@ func TestMountsHandlerRemovesPersistedStateWhenMountsEmpty(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
 		t.Fatalf("MkdirAll(state path dir): %v", err)
 	}
-	if err := os.WriteFile(statePath, []byte("stale\n"), 0o644); err != nil {
+	if err := os.WriteFile(statePath, []byte("UUID=stale\t/perm/stale\text4\tdefaults,nosuid,nodev,nofail\t0\t2\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile(stale state): %v", err)
 	}
 
+	stubMountOperations(t, map[string]bool{})
 	opts := Options{StateDir: stateDir}
 	doc := cloudConfigDoc{Mounts: [][]any{}}
 	handler := mountsHandler{}
@@ -226,4 +240,51 @@ func TestMountsHandlerRemovesPersistedStateWhenMountsEmpty(t *testing.T) {
 	if len(second.ModulesApplied) != 0 {
 		t.Fatalf("second run ModulesApplied = %v, want none", second.ModulesApplied)
 	}
+}
+
+func TestMountsHandlerAppliesConfiguredMountOnce(t *testing.T) {
+	mounted := map[string]bool{}
+	mountCalls := stubMountOperations(t, mounted)
+	stateDir := filepath.Join(t.TempDir(), "state")
+	opts := Options{StateDir: stateDir}
+	doc := cloudConfigDoc{Mounts: [][]any{
+		{"UUID=data", "/perm/data", "ext4", "rw", "0", "2"},
+	}}
+	handler := mountsHandler{}
+
+	first := &Result{}
+	if err := handler.Apply(NewModuleContext(opts, doc, first)); err != nil {
+		t.Fatalf("Apply() first run error = %v", err)
+	}
+	if *mountCalls != 1 || !mounted["/perm/data"] {
+		t.Fatalf("mount calls/status = %d/%t, want 1/true", *mountCalls, mounted["/perm/data"])
+	}
+
+	second := &Result{}
+	if err := handler.Apply(NewModuleContext(opts, doc, second)); err != nil {
+		t.Fatalf("Apply() second run error = %v", err)
+	}
+	if *mountCalls != 1 {
+		t.Fatalf("mount calls = %d, want one mount across repeated applies", *mountCalls)
+	}
+}
+
+func stubMountOperations(t *testing.T, mounted map[string]bool) *int {
+	t.Helper()
+	previousMounted := mountTargetIsMounted
+	previousMount := mountFilesystem
+	calls := 0
+	mountTargetIsMounted = func(target string) (bool, error) {
+		return mounted[target], nil
+	}
+	mountFilesystem = func(entry mountEntry) error {
+		calls++
+		mounted[entry.Target] = true
+		return nil
+	}
+	t.Cleanup(func() {
+		mountTargetIsMounted = previousMounted
+		mountFilesystem = previousMount
+	})
+	return &calls
 }

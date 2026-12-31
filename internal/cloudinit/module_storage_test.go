@@ -68,6 +68,47 @@ func TestStorageHandlerFormatsMissingFilesystemAndWritesState(t *testing.T) {
 	}
 }
 
+func TestStorageHandlerRefusesPartitionedDisk(t *testing.T) {
+	doc := cloudConfigDoc{
+		Storage: &storageConfig{
+			Version: 1,
+			Config: []storageConfigItem{
+				{Type: "disk", ID: "perm-disk", Path: "/dev/disk/by-id/virtio-perm"},
+				{Type: "format", ID: "perm-fs", Volume: "perm-disk", FSType: "ext4"},
+			},
+		},
+	}
+	prevProbe := probeStorageFilesystem
+	prevFormat := formatStorageFilesystem
+	probeStorageFilesystem = func(string) (storageFilesystemProbe, error) {
+		return storageFilesystemProbe{partitioned: true, exists: true}, nil
+	}
+	formatCalls := 0
+	formatStorageFilesystem = func(string, string, string) error {
+		formatCalls++
+		return nil
+	}
+	t.Cleanup(func() {
+		probeStorageFilesystem = prevProbe
+		formatStorageFilesystem = prevFormat
+	})
+
+	err := (storageHandler{}).Apply(NewModuleContext(Options{StateDir: t.TempDir()}, doc, &Result{}))
+	if err == nil || !strings.Contains(err.Error(), "has a partition table") {
+		t.Fatalf("Apply() error = %v, want partition-table refusal", err)
+	}
+	if formatCalls != 0 {
+		t.Fatalf("formatStorageFilesystem() calls = %d, want 0", formatCalls)
+	}
+}
+
+func TestParseStorageFilesystemProbeDetectsPartitionTable(t *testing.T) {
+	probe := parseStorageFilesystemProbe("PTUUID=1234\nPTTYPE=gpt\n")
+	if !probe.partitioned || !probe.exists {
+		t.Fatalf("probe = %#v, want existing partitioned device", probe)
+	}
+}
+
 func TestStorageHandlerRejectsUnsafeDiskTarget(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")

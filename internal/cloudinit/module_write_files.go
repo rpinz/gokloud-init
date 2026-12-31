@@ -3,7 +3,9 @@ package cloudinit
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,17 +39,36 @@ func (writeFilesHandler) Apply(ctx *ModuleContext) error {
 		return nil
 	}
 
-	var regular, deferred []writeFileItem
-	for _, item := range ctx.Doc.WriteFiles {
+	type orderedWriteFile struct {
+		index int
+		item  writeFileItem
+	}
+	var regular, deferred []orderedWriteFile
+	for index, item := range ctx.Doc.WriteFiles {
+		ordered := orderedWriteFile{index: index, item: item}
 		if item.Defer {
-			deferred = append(deferred, item)
+			deferred = append(deferred, ordered)
 		} else {
-			regular = append(regular, item)
+			regular = append(regular, ordered)
 		}
 	}
-	for _, item := range append(regular, deferred...) {
-		if err := writeConfiguredFile(item); err != nil {
+	for _, entry := range append(regular, deferred...) {
+		if entry.item.Append {
+			done, err := isWriteFileAppendDone(ctx.Options, entry.index, entry.item)
+			if err != nil {
+				return err
+			}
+			if done {
+				continue
+			}
+		}
+		if err := writeConfiguredFile(entry.item); err != nil {
 			return err
+		}
+		if entry.item.Append {
+			if err := markWriteFileAppendDone(ctx.Options, entry.index, entry.item); err != nil {
+				return err
+			}
 		}
 	}
 	if err := ctx.MarkModuleDone(moduleWriteFile); err != nil {
@@ -55,6 +76,39 @@ func (writeFilesHandler) Apply(ctx *ModuleContext) error {
 	}
 	ctx.RecordModuleApplied(moduleWriteFile)
 	return nil
+}
+
+func writeFileAppendMarkerPath(opts Options, index int, item writeFileItem) (string, error) {
+	payload, err := json.Marshal(item)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	name := fmt.Sprintf("%s.append-%d-%x.done", moduleWriteFile, index, sum)
+	return filepath.Join(opts.StateDir, "modules", name), nil
+}
+
+func isWriteFileAppendDone(opts Options, index int, item writeFileItem) (bool, error) {
+	path, err := writeFileAppendMarkerPath(opts, index, item)
+	if err != nil {
+		return false, err
+	}
+	_, err = os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func markWriteFileAppendDone(opts Options, index int, item writeFileItem) error {
+	path, err := writeFileAppendMarkerPath(opts, index, item)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, []byte(time.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
 }
 
 func writeConfiguredFile(item writeFileItem) error {
@@ -74,7 +128,7 @@ func writeConfiguredFile(item writeFileItem) error {
 		return fmt.Errorf("permissions for %s: %w", path, err)
 	}
 	if item.Append {
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		if err := mkdirAllNoFollow(filepath.Dir(path), 0o750); err != nil {
 			return err
 		}
 		f, err := openFileNoFollow(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, perm)
@@ -82,6 +136,10 @@ func writeConfiguredFile(item writeFileItem) error {
 			return err
 		}
 		if _, err := f.Write(payload); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Chmod(perm); err != nil {
 			_ = f.Close()
 			return err
 		}
@@ -232,11 +290,56 @@ func resolveExistingPath(path string) (string, error) {
 }
 
 func openDirNoFollow(path string) (*os.File, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("directory path %q must be absolute", path)
+	}
+	path = filepath.Clean(path)
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		next, openErr := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		_ = syscall.Close(fd)
+		if openErr != nil {
+			return nil, openErr
+		}
+		fd = next
+	}
 	return os.NewFile(uintptr(fd), path), nil
+}
+
+func mkdirAllNoFollow(path string, perm os.FileMode) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("directory path %q must be absolute", path)
+	}
+	path = filepath.Clean(path)
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		next, openErr := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		if errors.Is(openErr, syscall.ENOENT) {
+			if mkdirErr := syscall.Mkdirat(fd, part, uint32(perm)); mkdirErr != nil && !errors.Is(mkdirErr, syscall.EEXIST) {
+				_ = syscall.Close(fd)
+				return mkdirErr
+			}
+			next, openErr = syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		}
+		_ = syscall.Close(fd)
+		if openErr != nil {
+			return openErr
+		}
+		fd = next
+	}
+	return syscall.Close(fd)
 }
 
 func openFileNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
@@ -257,7 +360,7 @@ func openFileNoFollow(path string, flags int, perm os.FileMode) (*os.File, error
 
 func writeFileAtomicNoFollow(path string, payload []byte, perm os.FileMode) error {
 	parentDir := filepath.Dir(path)
-	if err := os.MkdirAll(parentDir, 0o750); err != nil {
+	if err := mkdirAllNoFollow(parentDir, 0o750); err != nil {
 		return err
 	}
 	dir, err := openDirNoFollow(parentDir)

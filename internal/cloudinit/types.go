@@ -17,6 +17,7 @@ const (
 	sshTargetsFile   = "ssh-targets"
 	hostnameFile     = "hostname"
 	timezoneFile     = "timezone"
+	instanceIDFile   = "instance-id"
 	caCertsStateDir  = "ca-certs"
 	caCertsModeFile  = "remove-defaults"
 	caCertsPEMFile   = "trusted.pem"

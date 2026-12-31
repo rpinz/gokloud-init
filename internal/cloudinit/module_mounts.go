@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -21,6 +22,11 @@ type mountEntry struct {
 	Freq    int
 	PassNo  int
 }
+
+var (
+	mountTargetIsMounted = defaultMountTargetIsMounted
+	mountFilesystem      = defaultMountFilesystem
+)
 
 var (
 	requiredMountOptions = []string{"nosuid", "nodev", "nofail"}
@@ -96,9 +102,62 @@ func (mountsHandler) Apply(ctx *ModuleContext) error {
 	if err != nil {
 		return err
 	}
+	statePath := filepath.Join(ctx.Options.StateDir, mountsStateFile)
+	existing, err := os.ReadFile(statePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	desired := renderMountState(entries)
+	stateMatches := err == nil && bytes.Equal(existing, desired)
+	if errors.Is(err, os.ErrNotExist) && len(desired) == 0 {
+		stateMatches = true
+	}
+	oldTargets, err := mountStateTargets(existing)
+	if err != nil {
+		return err
+	}
+	newTargets := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		newTargets[entry.Target] = struct{}{}
+	}
+	for _, target := range oldTargets {
+		if _, retained := newTargets[target]; retained {
+			continue
+		}
+		mounted, err := mountTargetIsMounted(target)
+		if err != nil {
+			return err
+		}
+		if mounted {
+			return fmt.Errorf("mount target %q is still mounted but no longer configured; unmount it before changing mounts", target)
+		}
+	}
+	mountedTargets := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		mounted, err := mountTargetIsMounted(entry.Target)
+		if err != nil {
+			return err
+		}
+		if mounted {
+			if !stateMatches {
+				return fmt.Errorf("mount target %q is already mounted with different or unknown configuration", entry.Target)
+			}
+		}
+		mountedTargets[entry.Target] = mounted
+	}
 	changed, err := reconcileMountState(ctx.Options, entries)
 	if err != nil {
 		return err
+	}
+	mountedAny := false
+	for _, entry := range entries {
+		if mountedTargets[entry.Target] {
+			continue
+		}
+		if err := mountFilesystem(entry); err != nil {
+			return err
+		}
+		mountedAny = true
 	}
 	done, err := ctx.IsModuleDone(moduleMounts)
 	if err != nil {
@@ -109,7 +168,7 @@ func (mountsHandler) Apply(ctx *ModuleContext) error {
 			return err
 		}
 	}
-	if changed || !done {
+	if changed || !done || mountedAny {
 		ctx.RecordModuleApplied(moduleMounts)
 	}
 	return nil
@@ -265,6 +324,9 @@ func normalizeMountTarget(target, path string) (string, error) {
 	if !filepath.IsAbs(target) {
 		return "", fmt.Errorf("%s: value %q must be absolute", path, target)
 	}
+	if strings.ContainsAny(target, " \t\r\n") {
+		return "", fmt.Errorf("%s: value must not contain whitespace", path)
+	}
 	target = filepath.Clean(target)
 	for _, allowed := range allowedMountPrefixes {
 		if target == allowed || strings.HasPrefix(target, allowed+"/") {
@@ -395,6 +457,81 @@ func reconcileMountState(opts Options, entries []mountEntry) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+func mountStateTargets(raw []byte) ([]string, error) {
+	var targets []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 6 {
+			return nil, errors.New("invalid persisted mount state")
+		}
+		target, err := normalizeMountTarget(fields[1], "mount state target")
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, target)
+	}
+	return targets, nil
+}
+
+func defaultMountTargetIsMounted(target string) (bool, error) {
+	raw, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false, fmt.Errorf("read mount table: %w", err)
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 6 && unescape.Replace(fields[4]) == target {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func defaultMountFilesystem(entry mountEntry) error {
+	if err := mkdirAllNoFollow(entry.Target, 0o750); err != nil {
+		return fmt.Errorf("create mount target %q: %w", entry.Target, err)
+	}
+	target, err := openDirNoFollow(entry.Target)
+	if err != nil {
+		return fmt.Errorf("open mount target %q: %w", entry.Target, err)
+	}
+	defer target.Close()
+
+	args := []string{"-t", entry.FSType}
+	if options := runtimeMountOptions(entry.Options); options != "" {
+		args = append(args, "-o", options)
+	}
+	args = append(args, "--", entry.Source, "/proc/self/fd/3")
+	cmd := exec.Command("mount", args...)
+	cmd.ExtraFiles = []*os.File{target}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		message := strings.TrimSpace(string(output))
+		if message == "" {
+			message = err.Error()
+		}
+		return fmt.Errorf("mount %q on %q failed: %s", entry.Source, entry.Target, message)
+	}
+	return nil
+}
+
+func runtimeMountOptions(raw string) string {
+	var options []string
+	for _, option := range strings.Split(raw, ",") {
+		switch {
+		case option == "", option == "defaults", option == "nofail", strings.HasPrefix(option, "x-systemd."):
+			continue
+		default:
+			options = append(options, option)
+		}
+	}
+	return strings.Join(options, ",")
 }
 
 func renderMountState(entries []mountEntry) []byte {

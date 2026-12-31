@@ -1,0 +1,48 @@
+version: 2
+project_name: gokloud-init
+
+builds:
+  - id: dhcp
+    main: ./cmd/gokloud-init-dhcp
+    binary: gokloud-init-dhcp
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64, arm, 386]
+    goarm: ["7"]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+  - id: ntp
+    main: ./cmd/gokloud-init-ntp
+    binary: gokloud-init-ntp
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64, arm, 386]
+    goarm: ["7"]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+  - id: ssh
+    main: ./cmd/gokloud-init-ssh
+    binary: gokloud-init-ssh
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64, arm, 386]
+    goarm: ["7"]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+
+archives:
+  - ids: [dhcp, ntp, ssh]
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ if .Arm }}v{{ .Arm }}{{ end }}
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+release:
+  draft: true

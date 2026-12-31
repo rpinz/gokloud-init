@@ -21,9 +21,10 @@ type storageFormatTarget struct {
 }
 
 type storageFilesystemProbe struct {
-	exists bool
-	fstype string
-	label  string
+	exists      bool
+	partitioned bool
+	fstype      string
+	label       string
 }
 
 type storageState struct {
@@ -84,6 +85,9 @@ func (storageHandler) Apply(ctx *ModuleContext) error {
 		}
 		if isStorageSeedLabel(probe.label) {
 			return fmt.Errorf("storage target %q resolves to seed media label CIDATA and is unsafe", target.device)
+		}
+		if probe.partitioned {
+			return fmt.Errorf("storage target %q has a partition table; refusing to format the whole disk", target.device)
 		}
 
 		action := "existing"
@@ -292,8 +296,13 @@ func defaultProbeStorageFilesystem(device string) (storageFilesystemProbe, error
 		return storageFilesystemProbe{}, fmt.Errorf("probe filesystem on %q: %s", device, msg)
 	}
 
+	out := parseStorageFilesystemProbe(string(raw))
+	return out, nil
+}
+
+func parseStorageFilesystemProbe(raw string) storageFilesystemProbe {
 	out := storageFilesystemProbe{}
-	for _, line := range strings.Split(string(raw), "\n") {
+	for _, line := range strings.Split(raw, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
 			continue
@@ -303,10 +312,12 @@ func defaultProbeStorageFilesystem(device string) (storageFilesystemProbe, error
 			out.fstype = strings.ToLower(strings.TrimSpace(value))
 		case "LABEL":
 			out.label = strings.TrimSpace(value)
+		case "PTTYPE":
+			out.partitioned = strings.TrimSpace(value) != ""
 		}
 	}
-	out.exists = out.fstype != ""
-	return out, nil
+	out.exists = out.fstype != "" || out.partitioned
+	return out
 }
 
 func defaultFormatStorageFilesystem(device, fstype, label string) error {

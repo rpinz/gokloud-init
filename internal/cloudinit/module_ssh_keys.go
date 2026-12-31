@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type sshKeysHandler struct{}
@@ -50,6 +51,26 @@ func (sshKeysHandler) Apply(ctx *ModuleContext) error {
 		return nil
 	}
 
+	enabled := true
+	if ctx.Doc.SSH != nil && ctx.Doc.SSH.Enabled != nil {
+		enabled = *ctx.Doc.SSH.Enabled
+	}
+	if !enabled {
+		targetKeys, targetErr := buildSSHKeyTargets(ctx.Doc)
+		var resolvedTargets map[string]resolvedSSHTarget
+		if targetErr == nil {
+			resolvedTargets, targetErr = resolveSSHTargets(targetKeys)
+		}
+		if err := disableSSHState(ctx.Options, resolvedTargets); err != nil {
+			return errors.Join(targetErr, err)
+		}
+		if err := ctx.MarkModuleDone(moduleSSHKeys); err != nil {
+			return errors.Join(targetErr, err)
+		}
+		ctx.RecordModuleApplied(moduleSSHKeys)
+		return targetErr
+	}
+
 	targetKeys, err := buildSSHKeyTargets(ctx.Doc)
 	if err != nil {
 		return err
@@ -57,21 +78,6 @@ func (sshKeysHandler) Apply(ctx *ModuleContext) error {
 	resolvedTargets, err := resolveSSHTargets(targetKeys)
 	if err != nil {
 		return err
-	}
-
-	enabled := true
-	if ctx.Doc.SSH != nil && ctx.Doc.SSH.Enabled != nil {
-		enabled = *ctx.Doc.SSH.Enabled
-	}
-	if !enabled {
-		if err := disableSSHState(ctx.Options, resolvedTargets); err != nil {
-			return err
-		}
-		if err := ctx.MarkModuleDone(moduleSSHKeys); err != nil {
-			return err
-		}
-		ctx.RecordModuleApplied(moduleSSHKeys)
-		return nil
 	}
 
 	targetUsers := sortedMapKeys(targetKeys)
@@ -196,6 +202,9 @@ func resolveSSHTargets(targetKeys map[string][]string) (map[string]resolvedSSHTa
 }
 
 func disableSSHState(opts Options, targets map[string]resolvedSSHTarget) error {
+	if err := writeFileAtomic(filepath.Join(opts.StateDir, sshStateFile), []byte(sshDisabled+"\n"), 0o600); err != nil {
+		return err
+	}
 	managed, err := readSSHManagedTargets(opts.StateDir)
 	if err != nil {
 		return err
@@ -213,14 +222,45 @@ func disableSSHState(opts Options, targets map[string]resolvedSSHTarget) error {
 	}
 	sort.Strings(paths)
 	for _, path := range paths {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeAuthorizedKeys(path); err != nil {
 			return err
 		}
 	}
-	if err := writeFileAtomic(filepath.Join(opts.StateDir, sshStateFile), []byte(sshDisabled+"\n"), 0o600); err != nil {
+	return removeSSHManagedTargets(opts.StateDir)
+}
+
+func removeAuthorizedKeys(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path ||
+		filepath.Base(path) != "authorized_keys" || filepath.Base(filepath.Dir(path)) != ".ssh" {
+		return nil
+	}
+	home := filepath.Dir(filepath.Dir(path))
+	if _, err := sanitizeSSHHomeDir(home, ""); err != nil {
+		return nil
+	}
+
+	// Traverse from the filesystem root without following directory symlinks.
+	// This keeps state entries and symlinked parents from escaping allowed homes.
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
 		return err
 	}
-	return removeSSHManagedTargets(opts.StateDir)
+	for _, part := range strings.Split(strings.TrimPrefix(filepath.Dir(path), "/"), "/") {
+		next, openErr := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		_ = syscall.Close(fd)
+		if openErr != nil {
+			if errors.Is(openErr, syscall.ENOENT) || errors.Is(openErr, syscall.ENOTDIR) || errors.Is(openErr, syscall.ELOOP) {
+				return nil
+			}
+			return openErr
+		}
+		fd = next
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Unlinkat(fd, "authorized_keys"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func writeSSHManagedTargets(stateDir string, targets []string) error {
@@ -251,13 +291,18 @@ func removeSSHManagedTargets(stateDir string) error {
 
 func writeAuthorizedKeys(target resolvedSSHTarget, keys []string) error {
 	dir := filepath.Dir(target.AuthorizedKeysPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirAllNoFollow(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	sshDir, err := openDirNoFollow(dir)
+	if err != nil {
 		return err
 	}
-	if err := os.Chown(dir, target.UID, target.GID); err != nil {
+	defer sshDir.Close()
+	if err := syscall.Fchown(int(sshDir.Fd()), target.UID, target.GID); err != nil {
+		return err
+	}
+	if err := syscall.Fchmod(int(sshDir.Fd()), 0o700); err != nil {
 		return err
 	}
 
@@ -270,18 +315,23 @@ func writeAuthorizedKeys(target resolvedSSHTarget, keys []string) error {
 
 func writeOwnedFileAtomic(path string, payload []byte, perm os.FileMode, uid, gid int) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := mkdirAllNoFollow(dir, 0o750); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	dirFD, err := openDirNoFollow(dir)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
+	defer dirFD.Close()
+	base := filepath.Base(path)
+	tmpName, tmp, err := createTempFileNoFollow(dirFD, base, perm)
+	if err != nil {
+		return err
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = syscall.Unlinkat(int(dirFD.Fd()), tmpName)
 		}
 	}()
 	if _, err := tmp.Write(payload); err != nil {
@@ -299,16 +349,10 @@ func writeOwnedFileAtomic(path string, payload []byte, perm os.FileMode, uid, gi
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := syscall.Renameat(int(dirFD.Fd()), tmpName, int(dirFD.Fd()), base); err != nil {
 		return err
 	}
 	cleanup = false
-	if err := os.Chmod(path, perm); err != nil {
-		return err
-	}
-	if err := os.Chown(path, uid, gid); err != nil {
-		return err
-	}
 	return nil
 }
 

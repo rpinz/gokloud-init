@@ -33,7 +33,7 @@ Only the keys below are acted on.
 | Module/key family | Supported keys/forms | Appliance-safe boundary |
 | --- | --- | --- |
 | `storage` | `version: 1`, `config` with `disk` (`id`,`path`) + `format` (`id`,`volume`,`fstype`,`label`) | Formats only `ext4` on stable `/dev/disk/by-*` paths, refuses CIDATA labels/paths, never repartitions, and refuses conflicting existing FS/label. |
-| `mounts` | List entries `[source,target,fstype,options,freq,passno]` (2..6 fields) | Target must be under `/perm`, `/run`, or `/tmp`; options are allowlisted; `nosuid,nodev,nofail` are enforced. |
+| `mounts` | List entries `[source,target,fstype,options,freq,passno]` (2..6 fields) | Applies mounts at runtime; target must be under `/perm`, `/run`, or `/tmp`; options are allowlisted; `nosuid,nodev,nofail` are enforced. A configured mounted target cannot be changed or removed until it is unmounted. |
 | `write_files` | `path`,`content`,`encoding`,`permissions`,`owner`,`append`,`defer` | Path must be under `/perm`, `/run`, or `/tmp`, and the resolved target must remain under those roots (symlink escape is rejected); owner must be root (`root:root`/`0:0`/empty). |
 | `ssh_authorized_keys`, `users[*].ssh_authorized_keys`, `ssh.enabled` | Top-level keys target `root`; `users` mapping entries require `name` and existing account (`users: - default` is accepted as passthrough) | No user creation. User homes must resolve under `/perm`. Manages only cloud-init-owned `authorized_keys`. |
 | `hostname`,`fqdn`,`prefer_fqdn_over_hostname`,`preserve_hostname`,`create_hostname_file` | Hostname/FQDN selection and persistence | `preserve_hostname: true` skips setting hostname. `create_hostname_file` is accepted for compatibility but no separate host file is created. |
@@ -43,7 +43,8 @@ Only the keys below are acted on.
 | `power_state_change` | `mode` (`poweroff`/`halt`/`reboot`), `delay`, `timeout` | Final-stage one-shot appliance power action with persisted dispatched marker. |
 
 Module state lives in `/perm/cloud-init/state` (`modules/*.done` plus module
-state files). Modules are once-per-instance unless state markers are removed.
+state files). Modules are once per `meta-data` `instance-id`; changing the ID
+clears module-owned state and markers while preserving operator network mode.
 
 ### Network subset (applied by `netbootstrap`)
 
@@ -56,7 +57,9 @@ state files). Modules are once-per-instance unless state markers are removed.
   netmask forms (for example `netmask: 24`).
 - Supports `dhcp4: true` or static IPv4 from `addresses[0]` (+ optional
   IPv4-only `gateway4`, `nameservers.addresses`).
-- Prefers `eth0`; otherwise uses the first sorted ethernet key.
+- Uses the selected configured interface for DHCP unless `-interface` is
+  explicitly supplied; prefers configured `eth0`, otherwise the first sorted
+  ethernet key.
 - Writes `/perm/network/mode` (`dhcp` or `static`) and
   `/perm/network/static-dhcp-lease.json` for static mode.
 - Default mode preserves existing `/perm/network/mode` as operator-owned state.
@@ -114,6 +117,24 @@ location.
   `gokloud-init-dhcp` applies new cloud-init state.
 - If wrappers use different `-cloud_state_dir` values, enable/disable and
   persisted settings will not line up.
+
+## CI and releases
+
+Pull requests and pushes to `main` run `go vet`, race-enabled tests, and a
+GoReleaser snapshot build. Releases are created as drafts from tags in
+`vMAJOR.MINOR.PATCH` form after the tagged commit passes CI on the default
+branch. Each release includes static Linux archives for `amd64`, `arm64`,
+`armv7`, and `386`, with all three wrapper binaries, a `SHA256SUMS` file, and a
+GitHub build-provenance attestation.
+
+To start a release, tag a CI-passing commit on the default branch and push it:
+
+```sh
+git tag -a v1.2.3 -m "v1.2.3"
+git push origin v1.2.3
+```
+
+The workflow opens a draft release for review before publication.
 
 ## Additional guardrails
 
